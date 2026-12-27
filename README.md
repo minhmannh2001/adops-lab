@@ -39,7 +39,29 @@ A fake ad platform API built on a deterministic generator: the same `FAKE_ADS_SE
 - **Google endpoint:** `POST /v18/customers/{id}/googleAds:search` with body `{query, pageSize, pageToken}`.
   - Only the `segments.date BETWEEN '...' AND '...'` part of the query is read.
   - Cost comes in `costMicros`. Like the real API, int64 fields are JSON strings.
-- **Tests:** `cd fake-ads && uv run pytest`
+
+## Ingest (Google)
+
+Fetches one account and one day from fake-ads, saves the raw JSON to S3, then upserts into ClickHouse.
+
+```bash
+cd ingest
+uv run python -m adops_ingest google 1112223333 2026-12-01
+```
+
+- **Raw:** `s3://raw/google/acc=<id>/date=<day>/run=<ts>-<id>.json`. Each run writes a new object and old ones are never overwritten, so any day can be re-parsed without calling the API.
+- **Warehouse:** `adops.ad_stats_daily` uses `ReplacingMergeTree(loaded_at)` keyed on (platform, account, ad, day).
+  - Running a day twice adds a newer version of each row. Read with `FINAL` to see one row per ad.
+  - Without `FINAL`, rows can show up twice until ClickHouse merges them in the background.
+- **Telemetry:**
+  - Spans are sent to `http://localhost:4318`. In Grafana, go to Explore → Tempo and look for service `adops-ingest`.
+  - Each trace has a root `ingest` span with children: the HTTP call to fake-ads, `s3 put` and `clickhouse insert`.
+  - Logs are JSON on stderr, and each line carries `trace_id`.
+- **Configuration (env):** `FAKE_ADS_URL`, `CLICKHOUSE_HOST/PORT/USER/PASSWORD/DB`, `S3_ENDPOINT`, `S3_BUCKET`, `OTLP_ENDPOINT`. The defaults point at the local compose stack.
+
+## Tests
+
+`make test` runs both test suites. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
 
 ## Notes
 

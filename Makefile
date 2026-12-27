@@ -1,4 +1,4 @@
-.PHONY: up down reset smoke
+.PHONY: up down reset smoke test
 
 up:
 	docker compose up -d --wait
@@ -13,3 +13,7 @@ reset:
 
 smoke:
 	./scripts/smoke.sh
+
+test:  # integration tests need `make up`
+	cd fake-ads && uv run pytest -q
+	cd ingest && uv run pytest -q
