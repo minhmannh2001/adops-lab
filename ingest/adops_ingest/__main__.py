@@ -10,6 +10,7 @@ import httpx
 from adops_ingest.google import GoogleAdapter
 from adops_ingest.pipeline import ingest
 from adops_ingest.raw_store import RawStore
+from adops_ingest.resilient_http import ResilientHttp
 from adops_ingest.telemetry import setup_telemetry
 from adops_ingest.warehouse import Warehouse
 
@@ -24,7 +25,7 @@ def main():
     args = ap.parse_args()
 
     env = os.environ.get
-    provider = setup_telemetry("adops-ingest", otlp_endpoint=env("OTLP_ENDPOINT", "http://localhost:4318"))
+    providers = setup_telemetry("adops-ingest", otlp_endpoint=env("OTLP_ENDPOINT", "http://localhost:4318"))
     ch = clickhouse_connect.get_client(host=env("CLICKHOUSE_HOST", "localhost"), port=int(env("CLICKHOUSE_PORT", "8123")),
                                        username=env("CLICKHOUSE_USER", "adops"), password=env("CLICKHOUSE_PASSWORD", "adops"))
     s3 = boto3.client("s3", endpoint_url=env("S3_ENDPOINT", "http://localhost:8333"), region_name="us-east-1",
@@ -33,10 +34,14 @@ def main():
     wh.create_schema()
     try:
         with httpx.Client(timeout=30) as http:
-            adapter = ADAPTERS[args.platform](http, base_url=env("FAKE_ADS_URL", "http://localhost:8080"))
+            # Client limit kept below the platform's so the token bucket, not 429s, paces us.
+            resilient = ResilientHttp(http, rate=float(env("API_RATE_PER_ACCOUNT", "2")), burst=2)
+            adapter = ADAPTERS[args.platform](resilient, base_url=env("FAKE_ADS_URL", "http://localhost:8080"),
+                                              page_size=int(env("PAGE_SIZE", "10000")))
             ingest(args.account_id, args.day, adapter=adapter, raw=RawStore(s3, env("S3_BUCKET", "raw")), wh=wh)
     finally:
-        provider.shutdown()  # flush spans before exit
+        for p in providers:
+            p.shutdown()  # flush spans and metrics before exit
 
 
 if __name__ == "__main__":

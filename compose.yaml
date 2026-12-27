@@ -61,6 +61,8 @@ services:
     build: ./fake-ads
     environment:
       FAKE_ADS_SEED: "42"
+      FAIL_RATE: ${FAIL_RATE:-0}      # e.g. FAIL_RATE=0.3 make up
+      RATE_LIMIT: ${RATE_LIMIT:-0}    # calls/second per account, 0 = unlimited
     ports: ["8080:8080"]
 
 volumes:

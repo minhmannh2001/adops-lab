@@ -3,9 +3,12 @@ import json
 import logging
 import sys
 
-from opentelemetry import trace
+from opentelemetry import metrics, trace
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -33,11 +36,17 @@ class JsonFormatter(logging.Formatter):
 
 
 def setup_telemetry(service: str, otlp_endpoint: str | None = "http://localhost:4318",
-                    log_stream=sys.stderr) -> TracerProvider:
-    provider = TracerProvider(resource=Resource.create({"service.name": service}))
+                    log_stream=sys.stderr) -> tuple[TracerProvider, MeterProvider]:
+    """Returns both providers; call .shutdown() on them before exit to flush."""
+    resource = Resource.create({"service.name": service})
+    provider = TracerProvider(resource=resource)
+    readers = []
     if otlp_endpoint:
         provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{otlp_endpoint}/v1/traces")))
+        readers.append(PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=f"{otlp_endpoint}/v1/metrics")))
     trace.set_tracer_provider(provider)
+    meter_provider = MeterProvider(resource=resource, metric_readers=readers)
+    metrics.set_meter_provider(meter_provider)
     HTTPXClientInstrumentor().instrument()
 
     handler = logging.StreamHandler(log_stream)
@@ -45,4 +54,4 @@ def setup_telemetry(service: str, otlp_endpoint: str | None = "http://localhost:
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(logging.INFO)
-    return provider
+    return provider, meter_provider

@@ -39,6 +39,10 @@ A fake ad platform API built on a deterministic generator: the same `FAKE_ADS_SE
 - **Google endpoint:** `POST /v18/customers/{id}/googleAds:search` with body `{query, pageSize, pageToken}`.
   - Only the `segments.date BETWEEN '...' AND '...'` part of the query is read.
   - Cost comes in `costMicros`. Like the real API, int64 fields are JSON strings.
+- **Injected faults:** both are set when the stack starts, e.g. `FAIL_RATE=0.3 RATE_LIMIT=3 docker compose up -d --wait fake-ads`.
+  - `FAIL_RATE`: the share of calls answered with HTTP 500.
+  - `RATE_LIMIT`: calls per second per account. Over the limit the answer is 429 with `Retry-After`.
+  - With a rate limit set, every response carries `X-Quota-Usage` (percent of this second's quota used, similar to Meta's usage header).
 
 ## Ingest (Google)
 
@@ -53,11 +57,19 @@ uv run python -m adops_ingest google 1112223333 2026-12-01
 - **Warehouse:** `adops.ad_stats_daily` uses `ReplacingMergeTree(loaded_at)` keyed on (platform, account, ad, day).
   - Running a day twice adds a newer version of each row. Read with `FINAL` to see one row per ad.
   - Without `FINAL`, rows can show up twice until ClickHouse merges them in the background.
+- **Resilience (`ResilientHttp`):** every API call goes through it.
+  - Retries 5xx, 429 and timeouts. On 429 it waits for `Retry-After`; otherwise it backs off exponentially with jitter (0.5 s, 1 s, 2 s… capped at 8 s), up to 5 attempts.
+  - 4xx errors other than 429 are not retried. When it gives up it raises `ApiError` with the status and the number of attempts.
+  - Paces itself with a token bucket per account (`API_RATE_PER_ACCOUNT`, default 2/s), and pauses 1 s when `X-Quota-Usage` reaches 80%.
+  - Keep the client rate **below** the platform's limit. A token bucket and a fixed one-second window count differently, so at the same rate a third call can still land in the platform's window.
+  - To see retries, run ingest with small pages: `PAGE_SIZE=2`.
 - **Telemetry:**
   - Spans are sent to `http://localhost:4318`. In Grafana, go to Explore → Tempo and look for service `adops-ingest`.
   - Each trace has a root `ingest` span with children: the HTTP call to fake-ads, `s3 put` and `clickhouse insert`.
+  - Every retry shows up as its own `POST` span.
+  - Metric `ads_api_errors_total{status}` (500, 429, transport) is in Prometheus.
   - Logs are JSON on stderr, and each line carries `trace_id`.
-- **Configuration (env):** `FAKE_ADS_URL`, `CLICKHOUSE_HOST/PORT/USER/PASSWORD/DB`, `S3_ENDPOINT`, `S3_BUCKET`, `OTLP_ENDPOINT`. The defaults point at the local compose stack.
+- **Configuration (env):** `FAKE_ADS_URL`, `CLICKHOUSE_HOST/PORT/USER/PASSWORD/DB`, `S3_ENDPOINT`, `S3_BUCKET`, `OTLP_ENDPOINT`, `API_RATE_PER_ACCOUNT`, `PAGE_SIZE`. The defaults point at the local compose stack.
 
 ## Tests
 

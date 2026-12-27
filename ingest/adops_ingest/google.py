@@ -1,8 +1,6 @@
 """Google Ads adapter: GAQL search over REST, rows normalized to DailyAdStat."""
 from datetime import date
 
-import httpx
-
 from adops_ingest.stats import DailyAdStat
 
 API_VERSION = "v18"
@@ -14,7 +12,8 @@ _QUERY = ("SELECT campaign.id, ad_group_ad.ad.id, segments.date, metrics.impress
 class GoogleAdapter:
     platform = "google"
 
-    def __init__(self, http: httpx.Client, base_url: str, page_size: int = 10_000):
+    def __init__(self, http, base_url: str, page_size: int = 10_000):
+        """http: a ResilientHttp (retries, rate limit per account, raises ApiError)."""
         self.http, self.base_url, self.page_size = http, base_url, page_size
 
     def fetch_raw(self, account_id: str, day: date) -> list[dict]:
@@ -24,8 +23,7 @@ class GoogleAdapter:
         body = {"query": _QUERY.format(day=day.isoformat()), "pageSize": self.page_size}
         pages = []
         while True:
-            res = self.http.post(url, json=body)
-            res.raise_for_status()
+            res = self.http.post(url, json=body, limit_key=account_id)
             page = res.json()
             pages.append({"account_id": account_id, **page})
             if not page.get("nextPageToken"):

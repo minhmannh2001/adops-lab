@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 import app as fake_ads
 from adops_ingest.google import GoogleAdapter
+from adops_ingest.resilient_http import ResilientHttp
 from adops_ingest.raw_store import RawStore
 from adops_ingest.warehouse import Warehouse
 
@@ -40,4 +41,4 @@ def s3():
 def deps(ch, s3):
     wh = Warehouse(*ch)
     wh.create_schema()
-    return GoogleAdapter(TestClient(fake_ads.app), base_url=""), RawStore(*s3), wh
+    return GoogleAdapter(ResilientHttp(TestClient(fake_ads.app)), base_url=""), RawStore(*s3), wh

@@ -5,13 +5,14 @@ from fastapi.testclient import TestClient
 import app as fake_ads
 from generator import generate
 from adops_ingest.google import GoogleAdapter
+from adops_ingest.resilient_http import ResilientHttp
 
 ACCOUNT = "1112223333"
 DAY = date(2026, 12, 1)
 
 
 def adapter():
-    return GoogleAdapter(TestClient(fake_ads.app), base_url="")
+    return GoogleAdapter(ResilientHttp(TestClient(fake_ads.app)), base_url="")
 
 
 def expected():
@@ -31,7 +32,7 @@ def test_normalize_turns_api_rows_into_yen_stats():
 
 
 def test_fetch_follows_every_page():
-    a = GoogleAdapter(TestClient(fake_ads.app), base_url="", page_size=5)
+    a = GoogleAdapter(ResilientHttp(TestClient(fake_ads.app)), base_url="", page_size=5)
     pages = a.fetch_raw(ACCOUNT, DAY)
     assert len(pages) > 1
     assert sorted(s.ad_id for s in a.normalize(pages)) == sorted(expected())
