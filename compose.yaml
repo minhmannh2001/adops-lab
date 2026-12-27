@@ -1,0 +1,70 @@
+# Ad Ops Lab infrastructure. Dev-only credentials, never reuse them anywhere else.
+name: adops-lab
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: adops
+      POSTGRES_PASSWORD: adops
+      POSTGRES_DB: adops
+    ports: ["5432:5432"]
+    volumes: [pg-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "adops", "-d", "adops"]
+      interval: 5s
+      retries: 20
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_USER: adops
+      CLICKHOUSE_PASSWORD: adops
+      CLICKHOUSE_DB: adops
+    ports: ["8123:8123"]
+    volumes: [ch-data:/var/lib/clickhouse]
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "adops", "--password", "adops", "-q", "SELECT 1"]
+      interval: 5s
+      retries: 20
+
+  s3:
+    # S3-compatible object store for raw API responses. MinIO images were pulled
+    # from Docker Hub and quay.io in 2025, so SeaweedFS stands in. No S3 auth: dev only.
+    image: chrislusf/seaweedfs:4.05
+    command: server -ip.bind=0.0.0.0 -dir=/data -s3 -s3.port=8333 -filer -master.volumeSizeLimitMB=64
+    ports: ["8333:8333", "8888:8888"]
+    volumes: [s3-data:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8888/ >/dev/null"]
+      interval: 5s
+      retries: 30
+
+  s3-init:
+    # One-shot job, run by `make up` after the stack is healthy.
+    # Kept out of `up --wait`, which treats any exited container as a failure.
+    profiles: [init]
+    image: chrislusf/seaweedfs:4.05
+    depends_on:
+      s3: { condition: service_healthy }
+    entrypoint: ["sh", "-c", "echo 's3.bucket.create -name raw' | weed shell -master=s3:9333"]
+    restart: "no"
+
+  lgtm:
+    image: grafana/otel-lgtm:latest
+    ports: ["3000:3000", "4317:4317", "4318:4318"]
+    volumes: [lgtm-data:/data]
+
+  fake-ads:
+    build: ./fake-ads
+    environment:
+      FAKE_ADS_SEED: "42"
+    ports: ["8080:8080"]
+
+volumes:
+  pg-data:
+  ch-data:
+  s3-data:
+  lgtm-data:
