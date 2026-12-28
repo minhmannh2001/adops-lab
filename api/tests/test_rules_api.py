@@ -61,3 +61,14 @@ def test_kill_switch_can_be_turned_on_and_off(ops_api):
     assert ops_api.put("/api/kill-switch", json={"on": True}).json() == {"on": True}
     assert ops_api.get("/api/kill-switch").json() == {"on": True}
     assert ops_api.put("/api/kill-switch", json={"on": "maybe"}).status_code == 422
+
+
+def test_audit_is_readable_per_action_and_cannot_be_changed_through_the_api(ops_api, pg):
+    action_id = _proposal(ops_api, pg)
+    ops_api.post(f"/api/proposals/{action_id}/approve")
+
+    rows = ops_api.get("/api/audit", params={"action_id": action_id}).json()
+
+    assert [(r["to_status"], r["actor"]) for r in rows] == [("PROPOSED", "rule:1"), ("APPROVED", "operator")]
+    for method in ("post", "put", "patch", "delete"):
+        assert getattr(ops_api, method)("/api/audit").status_code == 405

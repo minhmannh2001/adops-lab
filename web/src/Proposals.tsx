@@ -61,12 +61,12 @@ export default function Proposals() {
       {error && <p className="error">{error}</p>}
       <table>
         <thead>
-          <tr><th>Ad</th><th>Hành động</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Rule</th><th>Trạng thái</th><th>Guardrail</th><th></th></tr>
+          <tr><th>#</th><th>Ad</th><th>Hành động</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Rule</th><th>Trạng thái</th><th>Guardrail</th><th></th></tr>
         </thead>
         <tbody>
           {rows.map((p) => (
             <tr key={p.id}>
-              <td>{p.ad_id}</td><td>{p.action}</td><td>{fmt(p.before_value)}</td><td>{fmt(p.after_value)}{p.guardrail?.verdict === 'clamp' && ` (clamp từ ${fmt(p.guardrail.requested)})`}</td>
+              <td>{p.id}</td><td>{p.ad_id}</td><td>{p.action}</td><td>{fmt(p.before_value)}</td><td>{fmt(p.after_value)}{p.guardrail?.verdict === 'clamp' && ` (clamp từ ${fmt(p.guardrail.requested)})`}</td>
               <td>{reasonText(p.reason)}</td><td>#{p.rule_id}</td><td>{p.status}</td><td>{p.guardrail?.reason ?? ''}</td>
               <td>{p.status === 'PROPOSED' && <>
                 <button onClick={() => decide(p.id, 'approve')}>Approve</button>{' '}

@@ -3,6 +3,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from importlib.resources import files
 
+from opentelemetry import propagate
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -46,12 +47,20 @@ def save_proposals(conn, proposals: list[Proposal]) -> int:
     new = 0
     for p in proposals:
         row = asdict(p)
+        row.pop("auto")
         cur = conn.execute(
             "INSERT INTO actions (idempotency_key, rule_id, platform, account_id, ad_id, action, before_value, "
-            "after_value, reason, status) VALUES (%(idempotency_key)s, %(rule_id)s, %(platform)s, %(account_id)s, "
-            "%(ad_id)s, %(action)s, %(before)s, %(after)s, %(reason)s, %(status)s) ON CONFLICT (idempotency_key) DO NOTHING",
-            {**row, "reason": Jsonb(row["reason"])})
-        new += cur.rowcount
+            "after_value, reason, status, actor) VALUES (%(idempotency_key)s, %(rule_id)s, %(platform)s, %(account_id)s, "
+            "%(ad_id)s, %(action)s, %(before)s, %(after)s, %(reason)s, %(status)s, %(actor)s) "
+            "ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
+            {**row, "reason": Jsonb(row["reason"]), "actor": f"rule:{p.rule_id}"})
+        if (inserted := cur.fetchone()) is None:
+            continue
+        new += 1
+        if p.auto:  # PROPOSED then APPROVED, two audit rows; the trace is the current one (the DAG task's)
+            carrier = {}
+            propagate.inject(carrier)
+            approve(conn, inserted[0], traceparent=carrier.get("traceparent"), actor="rule")
     return new
 
 
@@ -74,14 +83,23 @@ def _transition(conn, action_id: int, to: str, done: set[str], **extra) -> dict 
     return row
 
 
-def approve(conn, action_id: int, traceparent: str | None = None) -> dict | None:
-    """None if the action does not exist; Conflict if it was rejected or is a dry run."""
+def approve(conn, action_id: int, traceparent: str | None = None, actor: str = "operator") -> dict | None:
+    """None if the action does not exist; Conflict if it was rejected or is a dry run.
+    actor: "operator" (no login in this demo; a real system takes the signed-in user) or "rule" (auto)."""
     return _transition(conn, action_id, "APPROVED", {"APPROVED", "EXECUTING", "DONE"}, traceparent=traceparent,
-                       approved_at=datetime.now(timezone.utc))
+                       approved_at=datetime.now(timezone.utc), actor=actor)
 
 
-def reject(conn, action_id: int) -> dict | None:
-    return _transition(conn, action_id, "REJECTED", {"REJECTED"})
+def reject(conn, action_id: int, actor: str = "operator") -> dict | None:
+    return _transition(conn, action_id, "REJECTED", {"REJECTED"}, actor=actor)
+
+
+def list_audit(conn, action_id: int | None = None, limit: int = 500) -> list[dict]:
+    """Oldest first for one action (its story); newest first across all actions."""
+    order = "id" if action_id is not None else "id DESC"
+    with conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute(f"SELECT * FROM audit WHERE %(a)s::bigint IS NULL OR action_id = %(a)s ORDER BY {order} "
+                           "LIMIT %(n)s", {"a": action_id, "n": limit}).fetchall()
 
 
 def kill_switch(conn) -> bool:

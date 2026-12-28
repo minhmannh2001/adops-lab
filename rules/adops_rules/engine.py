@@ -32,6 +32,7 @@ class Rule(BaseModel):
     action: Pause | SetBudget
     enabled: bool = True
     dry_run: bool = False  # proposals are recorded as DRY_RUN and never executed
+    auto: bool = False     # proposals are approved by the rule itself; the guardrail still applies
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class Proposal:
     reason: dict
     status: str
     idempotency_key: str
+    auto: bool = False     # approve right after saving (never for a dry run)
 
 
 def evaluate(rules: list[Rule], days: list[AdDay], state: dict[str, AdState], window_end: date) -> list[Proposal]:
@@ -88,7 +90,8 @@ def evaluate(rules: list[Rule], days: list[AdDay], state: dict[str, AdState], wi
                 rule.id, platform, account_id, ad_id, rule.action.type, before, after,
                 {"metric": rule.metric, "actual": actual, "op": rule.op, "threshold": rule.threshold,
                  "window_days": rule.window_days, "window_end": window_end.isoformat()},
-                "DRY_RUN" if rule.dry_run else "PROPOSED", f"{rule.id}:{platform}:{ad_id}:{window_end.isoformat()}"))
+                "DRY_RUN" if rule.dry_run else "PROPOSED", f"{rule.id}:{platform}:{ad_id}:{window_end.isoformat()}",
+                rule.auto and not rule.dry_run))
     return out
 
 

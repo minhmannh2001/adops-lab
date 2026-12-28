@@ -119,6 +119,11 @@ def create_app(ch, database: str = "adops", pg=None) -> FastAPI:
     def reject(action_id: int):
         return transition(store.reject, action_id)
 
+    @app.get("/api/audit")
+    def audit(action_id: int | None = None):
+        """Read-only on purpose: no route writes audit, and the table itself refuses UPDATE / DELETE."""
+        return store.list_audit(pg, action_id)
+
     @app.get("/api/kill-switch")
     def get_kill_switch():
         return {"on": store.kill_switch(pg)}

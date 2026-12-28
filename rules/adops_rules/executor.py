@@ -15,7 +15,7 @@ _latency = metrics.get_meter(__name__).create_histogram(
 LEASE = "30 seconds"
 MAX_ATTEMPTS = 3
 CLAIM = """
-UPDATE actions SET status = 'EXECUTING', claimed_by = %(worker)s, lease_until = now() + %(lease)s::interval,
+UPDATE actions SET status = 'EXECUTING', claimed_by = %(worker)s, actor = 'executor:' || %(worker)s, error = NULL, lease_until = now() + %(lease)s::interval,
                    attempts = attempts + 1, updated_at = now()
 WHERE id = (SELECT id FROM actions WHERE status = 'APPROVED' AND coalesce(retry_at, '-infinity') <= now()
             ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
@@ -62,6 +62,8 @@ def _guard(conn, live: dict, action: dict) -> guardrail.Decision:
 
 
 def _update(conn, action_id: int, sql: str, **params) -> dict:
+    """actions.actor is left as set when this turn began (claim: executor, reconcile grab: reconcile),
+    so the audit trigger records who made each later change too."""
     # ponytail: a manual span instead of psycopg auto-instrumentation, which would add a root trace per idle poll.
     with tracer.start_as_current_span("postgres UPDATE actions", attributes={"db.system": "postgresql"}), \
             conn.cursor(row_factory=dict_row) as cur:
@@ -132,7 +134,7 @@ def _parent(action: dict):
 
 
 RECONCILE = """
-UPDATE actions SET lease_until = now() + %(lease)s::interval, updated_at = now()
+UPDATE actions SET lease_until = now() + %(lease)s::interval, updated_at = now(), actor = 'reconcile'
 WHERE id = (SELECT id FROM actions
             WHERE status IN ('UNKNOWN', 'EXECUTING') AND coalesce(lease_until, '-infinity') < now()
             ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
