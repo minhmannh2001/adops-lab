@@ -7,7 +7,7 @@ import app as fake_ads
 from adops_ingest.resilient_http import ResilientHttp
 from adops_rules import store
 from adops_rules.engine import AdDay, AdState, evaluate
-from adops_rules.executor import run_once
+from adops_rules.executor import reconcile_once, run_once
 
 pytestmark = pytest.mark.integration
 AD = "act_7778889999-c1-a1"
@@ -18,9 +18,29 @@ PAUSE = {"name": "dừng", "metric": "cpa", "op": ">", "threshold": 8000, "windo
 
 @pytest.fixture
 def platform():
-    """fake-ads in-process with a clean ad state and write log."""
+    """fake-ads in-process with a clean ad state, write log and no write faults.
+    max_attempts=1 like the real executor: retries belong to the queue, not to one call."""
     fake_ads.app.state.ads, fake_ads.app.state.writes = {}, []
-    return ResilientHttp(TestClient(fake_ads.app), base_delay=0)
+    fake_ads.app.state.write_faults = {"status": None, "delay": 0}
+    return ResilientHttp(TestClient(fake_ads.app), max_attempts=1)
+
+
+@pytest.fixture
+def live_platform(platform):
+    """fake-ads served by uvicorn on a free port, for client timeouts (TestClient ignores them)."""
+    import threading
+
+    import httpx
+    import uvicorn
+    server = uvicorn.Server(uvicorn.Config(fake_ads.app, port=0, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    while not server.started:
+        pass
+    port = server.servers[0].sockets[0].getsockname()[1]
+    yield ResilientHttp(httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=0.5), max_attempts=1)
+    server.should_exit = True
+    thread.join()
 
 
 def propose(db, spec=PAUSE, ad_id=AD, budget=10000, platform="meta", account="act_7778889999") -> int:
@@ -168,3 +188,85 @@ def test_eleventh_action_of_the_day_on_one_account_is_blocked(db, platform):
     assert [r["status"] for r in results] == ["DONE"] * 10 + ["BLOCKED"]
     assert "daily limit" in results[-1]["guardrail"]["reason"]
     assert len(fake_ads.app.state.writes) == 10
+
+
+def test_write_that_lands_but_times_out_is_unknown_until_reconcile_finds_it_done(db, live_platform):
+    store.approve(db, propose(db))
+    fake_ads.app.state.write_faults = {"status": None, "delay": 1.5}   # writes, then answers after 1.5 s
+
+    unknown = run_once(db, live_platform, worker="w1")
+
+    assert unknown["status"] == "UNKNOWN"                               # never guess success or failure
+    fake_ads.app.state.write_faults = {"status": None, "delay": 0}
+    assert reconcile_once(db, live_platform)["status"] == "DONE"        # the ad is PAUSED on the platform
+    assert len(fake_ads.app.state.writes) == 1                          # no second write
+
+
+def test_client_error_fails_at_once_without_retry(db, platform):
+    store.approve(db, propose(db))
+    fake_ads.app.state.write_faults = {"status": 422, "delay": 0}
+
+    failed = run_once(db, platform, worker="w1")
+
+    assert (failed["status"], failed["attempts"]) == ("FAILED", 1)
+    assert run_once(db, platform, worker="w1") is None
+
+
+def test_server_error_is_retried_later_and_gives_up_after_three_attempts(db, platform):
+    def due_now():  # skip the back-off wait instead of sleeping in the test
+        db.execute("UPDATE actions SET retry_at = now()")
+
+    store.approve(db, propose(db))
+    fake_ads.app.state.write_faults = {"status": 500, "delay": 0}
+
+    first = run_once(db, platform, worker="w1")
+    assert first["status"] == "APPROVED" and first["retry_at"] > first["updated_at"]
+    assert run_once(db, platform, worker="w1") is None                  # not before retry_at
+    due_now()
+    assert run_once(db, platform, worker="w1")["status"] == "APPROVED"  # attempt 2
+    due_now()
+    gave_up = run_once(db, platform, worker="w1")                       # attempt 3
+    assert (gave_up["status"], gave_up["attempts"]) == ("FAILED", 3) and "gave up" in gave_up["error"]
+
+
+def test_server_error_that_clears_succeeds_on_retry(db, platform):
+    store.approve(db, propose(db))
+    fake_ads.app.state.write_faults = {"status": 503, "delay": 0}
+    run_once(db, platform, worker="w1")
+    fake_ads.app.state.write_faults = {"status": None, "delay": 0}
+    db.execute("UPDATE actions SET retry_at = now()")
+
+    assert run_once(db, platform, worker="w1")["status"] == "DONE"
+    assert len(fake_ads.app.state.writes) == 1
+
+
+def test_action_left_executing_by_a_dead_executor_is_finished_by_another_after_its_lease(db, platform):
+    from adops_rules.executor import claim
+    store.approve(db, propose(db))
+    claim(db, "dead-worker", lease="0 seconds")              # took it, then crashed before calling the platform
+    assert run_once(db, platform, worker="w2") is None        # EXECUTING is not up for normal claims
+
+    assert reconcile_once(db, platform)["status"] == "APPROVED"   # ad not paused yet: run it again
+    db.execute("UPDATE actions SET retry_at = now()")
+    done = run_once(db, platform, worker="w2")
+
+    assert (done["status"], done["claimed_by"]) == ("DONE", "w2")
+    assert len(fake_ads.app.state.writes) == 1
+
+
+def test_dead_executor_whose_write_landed_is_reconciled_to_done_without_writing_again(db, platform):
+    from adops_rules.executor import claim
+    store.approve(db, propose(db))
+    claim(db, "dead-worker", lease="0 seconds")
+    platform.post(f"/_state/ads/{AD}", json={"status": "PAUSED"})   # its write reached the platform, then it died
+
+    assert reconcile_once(db, platform)["status"] == "DONE"
+    assert len(fake_ads.app.state.writes) == 1
+
+
+def test_lease_still_running_is_left_alone(db, platform):
+    from adops_rules.executor import claim
+    store.approve(db, propose(db))
+    claim(db, "busy-worker")                                  # 30 s lease, still working
+
+    assert reconcile_once(db, platform) is None

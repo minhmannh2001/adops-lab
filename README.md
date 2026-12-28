@@ -196,8 +196,12 @@ Checked by hand (28/12/2026): two rules (pause at CPA > 8,000; dry-run +20% budg
 
 ```
 PROPOSED ──approve──► APPROVED ──claim──► EXECUTING ──guardrail allow/clamp, ok──► DONE
-    └─reject──► REJECTED      ▲                 ├─guardrail deny──► BLOCKED
-                              │                 └─error──► FAILED   (retry / UNKNOWN / reconcile: #14)
+    └─reject──► REJECTED      ▲  ▲              ├─guardrail deny ─────────────────► BLOCKED
+                              │  │              ├─4xx (not 429) ──────────────────► FAILED
+                              │  └── 5xx/429/connection error, retry_at = +10 s × attempts (3rd time: FAILED)
+                              │                 └─timeout after sending ──► UNKNOWN ─┐
+                              └──── reconcile: ad not as intended ◄──────────────────┤ (also EXECUTING with
+                                    reconcile: ad already as intended ──► DONE ◄─────┘  an expired lease)
                     kill switch on: nothing is claimed, actions wait in APPROVED
 ```
 
@@ -207,9 +211,13 @@ PROPOSED ──approve──► APPROVED ──claim──► EXECUTING ──gu
 - **fake-ads writes:** `POST /_state/ads/{ad_id}` (absolute values only, 422 otherwise), `GET /_state/writes` (every write received, for counting real calls). One shape for both platforms; real Google and Meta differ.
 
 - **Guardrail** (`adops_rules/guardrail.py`, pure): `check(action, live_state, ad_history, account_today, now, config)` → allow / clamp / deny with a reason. Budget changes held within ±20% of the ad's **live** budget (read from fake-ads just before sending); 24 h cooldown per ad; 10 actions per account per JST day. Defaults in `guardrail.Config`. The executor stores `{verdict, reason, requested}` in `actions.guardrail`; a clamped action's `after_value` is what was really sent.
+- **Failures (#14):** the executor's caller does not retry by itself (`max_attempts=1`); retries go through the queue so they are visible (`attempts`, `retry_at`, `error`). A timed-out write becomes UNKNOWN instead of being sent again blindly. The value to send (after the guardrail) is written to the row **before** the call, so reconcile knows what was meant.
+- **Reconcile:** `reconcile_once` takes one UNKNOWN action, or an EXECUTING one whose 30 s lease ran out (its executor died), reads the ad on fake-ads: already as intended → DONE without writing again; otherwise → APPROVED to run again. The executor loop runs `reconcile_once` then `run_once`.
+- **fake-ads write faults:** `PUT /_fake/write-faults {"status": 500}` answers writes with that error without writing; `{"delay": 15}` writes, then answers 15 s later (longer than the executor's 10 s timeout); `{}` clears.
+- **Metric:** `adops_action_latency_seconds{status}` histogram, approval to DONE / FAILED / BLOCKED. Grafana → Explore → Prometheus: `histogram_quantile(0.95, sum by (le, status) (rate(adops_action_latency_seconds_bucket[15m])))`. Exported every 60 s, so points of a killed executor not yet exported are lost.
 - **Kill switch:** `system_flags` row in Postgres, `GET/PUT /api/kill-switch {"on": true}`, button on the "Đề xuất" tab. Checked inside the claim statement: while on, nothing is claimed and approved actions wait (not BLOCKED); turning it off resumes them.
 
-Checked by hand (28/12/2026): double-click Approve on one proposal → one fake-ads write, action DONE, ad PAUSED; Reject on another → no write, approving it afterwards → 409; the Tempo trace of the click holds the executor and fake-ads spans. Guardrail (#13): kill switch on, two +50% budget proposals approved → still APPROVED after 5 s, no writes; switched off → both DONE, sent 33,600 (asked 42,000 from 28,000) and 57,600 (asked 72,000 from 48,000), reasons shown in the UI.
+Checked by hand (28/12/2026): double-click Approve on one proposal → one fake-ads write, action DONE, ad PAUSED; Reject on another → no write, approving it afterwards → 409; the Tempo trace of the click holds the executor and fake-ads spans. Guardrail (#13): kill switch on, two +50% budget proposals approved → still APPROVED after 5 s, no writes; switched off → both DONE, sent 33,600 (asked 42,000 from 28,000) and 57,600 (asked 72,000 from 48,000), reasons shown in the UI. Failures (#14): write delay 15 s → UNKNOWN after 10 s, reconciled to DONE 37 ms later; 422 → FAILED at attempt 1; 500 → APPROVED, retried at +10 s and +20 s, FAILED at attempt 3; executor killed while EXECUTING → after restart and lease expiry, reconciled to DONE with no second write; latency histogram visible in Prometheus.
 
 ## Tests
 

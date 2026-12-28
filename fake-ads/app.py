@@ -34,6 +34,19 @@ class FakeToday(BaseModel):
 # Ad changes made through the write endpoint, in memory: ad_id -> {"status": ..., "daily_budget": ...}.
 app.state.ads = {}
 app.state.writes = []  # every write received, in order, so tests and demos can count real calls
+app.state.write_faults = {"status": None, "delay": 0}
+
+
+class WriteFaults(BaseModel):
+    status: int | None = Field(None, ge=400, le=599)  # answer writes with this error, without writing
+    delay: float = Field(0, ge=0, le=120)             # write, then wait this long before answering
+
+
+@app.put("/_fake/write-faults")
+def set_write_faults(body: WriteFaults):
+    """Not a real platform endpoint. delay > client timeout = "the write landed but the caller timed out"."""
+    app.state.write_faults = body.model_dump()
+    return app.state.write_faults
 
 
 def _initial(ad_id: str) -> dict:
@@ -68,10 +81,13 @@ def change_ad(ad_id: str, change: AdChange, idempotency_key: str | None = Header
     """One write endpoint for both platforms; real Google and Meta each have their own shape."""
     if ad_id not in {ad.ad_id for ad in catalog()}:
         raise HTTPException(404, f"ad {ad_id} not found")
+    if status := app.state.write_faults["status"]:
+        raise HTTPException(status, "injected write fault")
     diff = change.model_dump(exclude_none=True)
     app.state.ads[ad_id] = {**app.state.ads.get(ad_id, {}), **diff}
     app.state.writes.append({"ad_id": ad_id, "change": diff, "idempotency_key": idempotency_key,
                              "at": datetime.now(ZoneInfo("UTC")).isoformat()})
+    time.sleep(app.state.write_faults["delay"])  # sync endpoint: runs in a worker thread, server stays up
     return {"ad_id": ad_id, **_initial(ad_id), **app.state.ads[ad_id]}
 
 

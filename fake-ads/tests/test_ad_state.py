@@ -34,3 +34,21 @@ def test_writes_reject_unknown_ads_and_relative_or_empty_changes():
     ad = client.get("/_state/ads", params={"account_id": "act_7778889999"}).json()[0]["ad_id"]
     for bad in [{}, {"daily_budget_pct": 20}, {"status": "DELETED"}, {"daily_budget": 0}]:
         assert client.post(f"/_state/ads/{ad}", json=bad).status_code == 422, bad
+
+
+def test_write_faults_fail_writes_with_a_status_or_apply_them_then_answer_late():
+    import time
+    app.state.ads, app.state.writes = {}, []
+    ad = client.get("/_state/ads", params={"account_id": "act_7778889999"}).json()[0]["ad_id"]
+
+    client.put("/_fake/write-faults", json={"status": 500})
+    assert client.post(f"/_state/ads/{ad}", json={"status": "PAUSED"}).status_code == 500
+    assert app.state.writes == []                                    # failed before writing
+
+    client.put("/_fake/write-faults", json={"delay": 0.3})
+    started = time.monotonic()
+    assert client.post(f"/_state/ads/{ad}", json={"status": "PAUSED"}).status_code == 200
+    assert time.monotonic() - started >= 0.3 and len(app.state.writes) == 1   # written, then slow
+
+    client.put("/_fake/write-faults", json={})
+    assert app.state.write_faults == {"status": None, "delay": 0}

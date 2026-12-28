@@ -1,5 +1,6 @@
 """Postgres side of rules and actions. Plain SQL; migrations are numbered files applied once."""
 from dataclasses import asdict
+from datetime import datetime, timezone
 from importlib.resources import files
 
 from psycopg.rows import dict_row
@@ -75,7 +76,8 @@ def _transition(conn, action_id: int, to: str, done: set[str], **extra) -> dict 
 
 def approve(conn, action_id: int, traceparent: str | None = None) -> dict | None:
     """None if the action does not exist; Conflict if it was rejected or is a dry run."""
-    return _transition(conn, action_id, "APPROVED", {"APPROVED", "EXECUTING", "DONE"}, traceparent=traceparent)
+    return _transition(conn, action_id, "APPROVED", {"APPROVED", "EXECUTING", "DONE"}, traceparent=traceparent,
+                       approved_at=datetime.now(timezone.utc))
 
 
 def reject(conn, action_id: int) -> dict | None:
