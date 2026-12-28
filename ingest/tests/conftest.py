@@ -42,3 +42,12 @@ def deps(ch, s3):
     wh = Warehouse(*ch)
     wh.create_schema()
     return GoogleAdapter(ResilientHttp(TestClient(fake_ads.app)), base_url=""), RawStore(*s3), wh
+
+
+@pytest.fixture(autouse=True)
+def all_conversions_in():
+    """Pin fake-ads' "today" long after the test days, or Meta numbers would depend on the run date."""
+    from datetime import date
+    fake_ads.app.state.fake_today = date(2030, 1, 1)
+    yield
+    fake_ads.app.state.fake_today = None

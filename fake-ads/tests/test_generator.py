@@ -47,3 +47,16 @@ def test_every_account_has_an_ad_that_spends_but_never_converts(seed):
     for acc in {ad.account_id for ad in catalog()}:
         assert any(cost > 0 and cv == 0
                    for (a, _), (cost, cv) in by_ad.items() if a == acc), acc
+
+
+@pytest.mark.parametrize("acc, window", [("act_7778889999", 28), ("1112223333", 14)])
+def test_conversions_seen_grow_with_query_date_and_settle_after_the_window(acc, window):
+    final = {s.ad_id: s.conversions for s in generate(42, acc, DAY)}
+    seen = [{s.ad_id: s.conversions for s in generate(42, acc, DAY, as_of=DAY + timedelta(days=age))}
+            for age in range(window + 5)]
+
+    for earlier, later in zip(seen, seen[1:]):
+        assert all(later[ad] >= earlier[ad] for ad in final)          # never goes down
+    assert seen[0] != final                                          # day 0: not all in yet
+    assert all(s == final for s in seen[window:])                    # complete at the window, then frozen
+    assert seen[window - 1] != final or sum(final.values()) == 0     # ...and not before it

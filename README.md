@@ -46,6 +46,9 @@ A fake ad platform API built on a deterministic generator: the same `FAKE_ADS_SE
   - Flow: `POST /v21.0/{act_id}/insights` returns a `report_run_id`; `GET /v21.0/{run_id}` returns its status; when the status is `Job Completed`, `GET /v21.0/{run_id}/insights?limit=&after=` returns the rows, paged by cursor.
   - Every number is a string, and `spend` is in yen (no micros).
   - Conversions come in `actions[]`. Only `purchase` counts. An ad without purchases has no `purchase` entry at all.
+- **Late conversions:** a day's conversions show up over time, as of "today" (JST). The reported share is front-loaded and reaches 100% after 28 days for Meta and 14 days for Google, then never changes. Example, a Meta ad with 10 final CV: 0 on day 0, 2 after 3 days, 6 after 10 days, 10 from day 28.
+  - Move time for a demo: `curl -X PUT localhost:8080/_fake/today -H 'Content-Type: application/json' -d '{"date": "2026-12-29"}'`; `{"date": null}` goes back to the real date. Or start with `FAKE_TODAY=2026-12-29`.
+  - Tests pin "today" to 2030-01-01 (every conversion in), so results do not depend on the run date.
 - **Injected faults:** both are set when the stack starts, e.g. `FAIL_RATE=0.3 RATE_LIMIT=3 docker compose up -d --wait fake-ads`.
   - `FAIL_RATE`: the share of calls answered with HTTP 500.
   - `RATE_LIMIT`: calls per second per account. Over the limit the answer is 429 with `Retry-After`.
@@ -94,7 +97,8 @@ uv run python -m adops_ingest meta act_7778889999 2026-12-01
 - **Run ids use `run_after` (the interval end)**: `scheduled__2026-12-27T15:00:00+00:00` processes Dec 27 JST. `backfill create --dry-run` also lists `run_after`, not the logical date.
 - **Manual runs** (`airflow dags trigger` without `--logical-date`) have no data interval in Airflow 3; they process the last finished JST day before the trigger time (`run_after - 1 day`).
 - **dbt tasks:** `dbt_run` then `dbt_test` (data tests only; unit tests run in `make test`). One at a time across runs, since dbt rebuilds whole tables. `dbt_test` is never retried. If it fails, `run_rules` ends `upstream_failed` and does not run. dbt lives in its own venv in the image; the `dbt/` folder is mounted.
-- **Params (run conf):** `account_id` (only this account; unknown ids fail before any API call), `lookback_days` (also refetch the N previous days; default 0 until issue #10).
+- **Params (run conf):** `account_id` (only this account; unknown ids fail before any API call), `lookback_days` (refetch the N previous days too).
+- **Lookback (late conversions):** by default each run refetches Meta's last 28 days and Google's last 14 (`planner.LOOKBACK_DAYS`): 29 + 15 + 15 = 59 fetch tasks per daily run. Newer loads win in `fct_ad_daily`, so old days' CV is updated without duplicate rows. **Backfills pass `lookback_days: 0`**, or a 7-day backfill becomes 7 × 29 Meta fetches.
 - **Catchup on**, `start_date` 2026-12-20 JST, `max_active_runs=2`, each task retried 2 times.
 - **Logs:** task logs carry `dag_run_id` and `trace_id`; the task's root span `airflow fetch` / `airflow load` has `airflow.dag_run_id`. Our JSON goes to stdout (Airflow files stderr as level=error).
 - Image: `apache/airflow:3.4.1` with `adops_ingest` installed; DAG folder mounted, so DAG edits need no rebuild. Ingest code edits need `docker compose build airflow`.
@@ -105,7 +109,7 @@ $AF dags unpause adops_daily     # backfills and catchup do not run while paused
 
 # Backfill Dec 1..7 for one account (onboarding): 7 runs, at most 2 at a time
 $AF backfill create --dag-id adops_daily --from-date 2026-12-01 --to-date 2026-12-07 \
-    --max-active-runs 2 --dag-run-conf '{"account_id": "act_7778889999"}'
+    --max-active-runs 2 --dag-run-conf '{"account_id": "act_7778889999", "lookback_days": 0}'
 
 # Rerun an old day: clear its run (by logical date = data_interval_start)
 $AF tasks clear adops_daily -s 2026-12-02T15:00:00+00:00 -e 2026-12-02T15:00:00+00:00 -y
@@ -118,6 +122,11 @@ Checked by hand (28/12/2026):
 - Backfill above: 7 runs, Dec 1..7 JST, 12 Meta rows each; no Google raw object written, so only that account's API was called. Never more than 2 runs at once.
 - Rerunning Dec 3: a second raw object, still 12 rows with `FINAL`.
 - Catchup: pause, delete the 2 latest scheduled runs (REST `DELETE /api/v2/dags/adops_daily/dagRuns/{run_id}`), unpause: the scheduler creates both again.
+
+Late conversion, checked by hand (28/12/2026), account 1112223333:
+- Fake today Dec 28, manual run (processes Dec 27, 15 fetch tasks: Dec 13..27): campaign c2 on Dec 24 (D-3) had 14 CV, CPA 20,788.
+- Fake today Dec 29, run again: 16 CV, CPA 18,190, in the mart and in the dashboard API. Still 18 rows for that day in `fct_ad_daily`.
+- Backfill Dec 10..11 with `lookback_days: 0`: one fetch task per run.
 
 ## dbt (staging → fact → mart)
 

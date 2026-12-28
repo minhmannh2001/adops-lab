@@ -49,7 +49,8 @@ def task_scope(platform: str):
     default_args={"retries": 2, "retry_delay": timedelta(seconds=30)},
     params={
         "account_id": Param(None, type=["null", "string"], description="Only this account (onboarding)"),
-        "lookback_days": Param(0, type="integer", minimum=0, description="Also refetch the N previous days"),
+        # null: each platform's window (Meta 28, Google 14) for late conversions. Backfills should pass 0.
+        "lookback_days": Param(None, type=["null", "integer"], minimum=0, description="Also refetch the N previous days"),
     },
     tags=["adops"],
 )

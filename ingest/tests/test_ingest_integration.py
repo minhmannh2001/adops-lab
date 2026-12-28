@@ -64,3 +64,16 @@ def test_fetch_then_load_from_raw_matches_ingest_and_reloading_adds_no_rows(deps
     want = generate(fake_ads.SEED, ACCOUNT, DAY)
     assert wh.count("google", ACCOUNT, DAY) == len(want)
     assert wh.total_cost_jpy("google", ACCOUNT, DAY) == sum(s.cost_jpy for s in want)
+
+
+def test_refetching_a_recent_day_a_day_later_raises_its_conversions_without_new_rows(deps):
+    adapter, raw, wh = deps
+    d3 = date(2026, 12, 10)   # "D-3" seen from Dec 13, then refetched on Dec 14
+    fake_ads.app.state.fake_today = date(2026, 12, 13)
+    ingest(ACCOUNT, d3, adapter=adapter, raw=raw, wh=wh)
+    cv_first = wh.total_conversions("google", ACCOUNT, d3)
+    fake_ads.app.state.fake_today = date(2026, 12, 14)
+    ingest(ACCOUNT, d3, adapter=adapter, raw=raw, wh=wh)
+
+    assert wh.total_conversions("google", ACCOUNT, d3) > cv_first
+    assert wh.count("google", ACCOUNT, d3) == 18

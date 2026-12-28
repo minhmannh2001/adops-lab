@@ -48,6 +48,9 @@ class Warehouse:
     def total_cost_jpy(self, platform: str, account_id: str, day: date) -> int:
         return self._scalar("sum(cost_jpy)", platform, account_id, day)
 
+    def total_conversions(self, platform: str, account_id: str, day: date) -> float:
+        return self._scalar("sum(conversions)", platform, account_id, day)
+
     def _scalar(self, expr, platform, account_id, day):
         return self.ch.query(
             f"SELECT {expr} FROM {self.db}.ad_stats_daily FINAL "

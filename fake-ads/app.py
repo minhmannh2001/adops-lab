@@ -7,7 +7,8 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -17,6 +18,23 @@ from generator import catalog, generate
 
 SEED = int(os.environ.get("FAKE_ADS_SEED", "42"))
 app = FastAPI(title="fake-ads")
+# "Today" decides how many late conversions are reported. A fixed date lets a demo move time forward.
+app.state.fake_today = date.fromisoformat(os.environ["FAKE_TODAY"]) if os.environ.get("FAKE_TODAY") else None
+
+
+def today() -> date:
+    return app.state.fake_today or datetime.now(ZoneInfo("Asia/Tokyo")).date()
+
+
+class FakeToday(BaseModel):
+    date: date | None
+
+
+@app.put("/_fake/today")
+def set_fake_today(body: FakeToday):
+    """Not a real platform endpoint: pretend it is another day. null goes back to the real date."""
+    app.state.fake_today = body.date
+    return {"today": today()}
 
 
 @dataclass
@@ -86,7 +104,7 @@ def google_search(customer_id: str, req: SearchRequest):
         raise HTTPException(400, "query must filter segments.date BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'")
     start, end = date.fromisoformat(m[1]), date.fromisoformat(m[2])
     stats = [s for i in range((end - start).days + 1)
-             for s in generate(SEED, customer_id, start + timedelta(days=i))]
+             for s in generate(SEED, customer_id, start + timedelta(days=i), as_of=today())]
     offset = int(req.pageToken or 0)
     page = stats[offset:offset + req.pageSize]
     body = {"results": [_google_row(s) for s in page]}
@@ -159,7 +177,7 @@ def meta_report_status(run_id: str):
 def meta_report_results(run_id: str, limit: int = 500, after: str | None = None):
     job = _job(run_id)
     days = (job["until"] - job["since"]).days + 1
-    stats = [s for i in range(days) for s in generate(SEED, job["account_id"], job["since"] + timedelta(days=i))]
+    stats = [s for i in range(days) for s in generate(SEED, job["account_id"], job["since"] + timedelta(days=i), as_of=today())]
     # Cursors are opaque to clients; here they just encode an offset.
     offset = int(base64.urlsafe_b64decode(after)) if after else 0
     body = {"data": [_meta_row(s) for s in stats[offset:offset + limit]]}
