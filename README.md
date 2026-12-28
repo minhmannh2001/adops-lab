@@ -150,12 +150,17 @@ Checked by hand (28/12/2026): a DAG run with all 6 tasks green; after inserting 
 
 - **API** (`api/`, FastAPI, host port 8090 because 8000 is often taken):
   - `GET /api/accounts`: accounts found in `fct_ad_daily`.
-  - `GET /api/accounts/{id}/cpa?start=YYYY-MM-DD&end=YYYY-MM-DD`: totals and one row per ad, plus `data_as_of` (latest `loaded_at` of that account, with its timezone).
+  - `GET /api/accounts/{id}/cpa?start=YYYY-MM-DD&end=YYYY-MM-DD&group_by=ad|campaign|day`: totals and `rows` (one per ad, campaign or day; default `ad`), plus `data_as_of` (latest `loaded_at` of that account, with its timezone).
+  - `group_by=day` returns every day of the range, empty days included (cost 0, `cpa: null`), via ClickHouse `ORDER BY day WITH FILL`. A chart gets exactly one point per day.
+  - All groupings read `fct_ad_daily` through one query; the GROUP BY columns come from a fixed map, never from user text. `mart_cpa_daily` is not read by the API.
   - Reads `fct_ad_daily` and sums over the range first, then divides: `cpa = round(cost / cv)`, `null` when cv = 0. A per-range CPA cannot be precomputed in dbt; `cpa()` in `adops_api/app.py` is the one place it is divided.
-  - Money is integer yen. `start` after `end` gives 400; an account with no rows gives 404. Both with a clear `detail`.
+  - Money is integer yen. `start` after `end` gives 400, a range over 366 days gives 400, an account with no rows gives 404, an unknown `group_by` gives 422.
   - Traces: FastAPI auto-instrumentation (HTTP span) plus a `clickhouse <name>` span per query, service `adops-api`. Telemetry comes from the shared helper in `adops_ingest.telemetry`.
-- **Web** (`web/`, React + Vite + TypeScript): account picker, date range (native date inputs), totals, table per ad, "Dữ liệu cập nhật đến … (JST)". CPA `null` shows "—". In compose it is a static build behind nginx, which forwards `/api` to the API (same origin, no CORS). For UI work: `cd web && npm run dev` (Vite proxies `/api` to localhost:8090).
+- **Web** (`web/`, React + Vite + TypeScript): account picker, date range (native date inputs), grouping (ad / campaign / day), totals, two daily charts (cost bars, CPA line; Recharts), table, "Dữ liệu cập nhật đến … (JST)". CPA `null` shows "—". In compose it is a static build behind nginx, which forwards `/api` to the API (same origin, no CORS). For UI work: `cd web && npm run dev` (Vite proxies `/api` to localhost:8090).
+- **Charts:** two charts side by side sharing the day axis, never one chart with two y-axes. Days without CV are a gap in the CPA line (`connectNulls=false`), not a 0; dots keep a lone day visible.
 - **Gotchas found here.**
+  - One clickhouse-connect client with a session refuses concurrent queries, and FastAPI runs sync endpoints in a thread pool. The dashboard fires two requests at once, so the API client has sessions off (`clickhouse_client()`).
+  - The table must use the grouping of the response it shows, not the select: right after a switch, old ad rows under campaign columns share React keys and leave stale rows. Older responses that land late are ignored.
   - clickhouse-connect returns naive datetimes. Sent without a zone, a browser in Tokyo reads them as local time, 9 hours off. The API marks them UTC.
   - `max()` over no rows in ClickHouse returns 1970-01-01, not NULL. Use `maxOrNull()`.
 

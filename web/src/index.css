@@ -9,3 +9,6 @@ body { font-family: system-ui, sans-serif; margin: 2rem; color: #1a1a1a; }
 table { border-collapse: collapse; }
 th, td { padding: 0.35rem 0.8rem; border-bottom: 1px solid #ddd; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.charts { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; max-width: 1100px; margin: 1rem 0 1.5rem; }
+.chart { margin: 0; }
+.chart figcaption { font-size: 0.9rem; color: #191919; margin-bottom: 0.25rem; }

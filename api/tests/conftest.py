@@ -2,11 +2,10 @@
 import uuid
 from datetime import date, datetime, timezone
 
-import clickhouse_connect
 import pytest
 from fastapi.testclient import TestClient
 
-from adops_api.app import create_app
+from adops_api.app import clickhouse_client, create_app
 
 COLUMNS = ["platform", "account_id", "campaign_id", "ad_id", "day", "impressions", "clicks", "cost", "cv", "loaded_at"]
 
@@ -14,7 +13,7 @@ COLUMNS = ["platform", "account_id", "campaign_id", "ad_id", "day", "impressions
 @pytest.fixture
 def ch():
     try:
-        client = clickhouse_connect.get_client(host="localhost", port=8123, username="adops", password="adops")
+        client = clickhouse_client()
     except Exception as e:
         pytest.skip(f"ClickHouse not reachable, run `make up`: {e}")
     db = f"test_{uuid.uuid4().hex[:8]}"

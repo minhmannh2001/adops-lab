@@ -1,15 +1,29 @@
 """Dashboard API: CPA per ad for one account and a date range, read from dbt's fct_ad_daily."""
 from datetime import date, timezone
+from typing import Literal
 
+import clickhouse_connect
 from fastapi import FastAPI, HTTPException
 from opentelemetry import trace
 
 tracer = trace.get_tracer(__name__)
 
 
+def clickhouse_client(host="localhost", port=8123, username="adops", password="adops"):
+    """One client for the whole API. FastAPI runs sync endpoints in a thread pool, and a client with a
+    session refuses concurrent queries, so sessions are off (we use no temp tables or session settings)."""
+    return clickhouse_connect.get_client(host=host, port=port, username=username, password=password,
+                                         autogenerate_session_id=False)
+
+
 def cpa(cost: int, cv: float) -> int | None:
     """Yen per conversion. No conversions means unknown, never 0. The one place CPA is divided."""
     return round(cost / cv) if cv else None
+
+
+MAX_DAYS = 366
+# Columns each grouping keeps. Picked from this fixed map, never from user text, so no SQL injection.
+GROUP_COLUMNS = {"ad": ["platform", "campaign_id", "ad_id"], "campaign": ["platform", "campaign_id"], "day": ["day"]}
 
 
 def create_app(ch, database: str = "adops") -> FastAPI:
@@ -25,26 +39,31 @@ def create_app(ch, database: str = "adops") -> FastAPI:
                     .named_results())
 
     @app.get("/api/accounts/{account_id}/cpa")
-    def account_cpa(account_id: str, start: date, end: date):
+    def account_cpa(account_id: str, start: date, end: date, group_by: Literal["ad", "campaign", "day"] = "ad"):
         if start > end:
             raise HTTPException(400, f"start ({start}) is after end ({end})")
+        if (days := (end - start).days + 1) > MAX_DAYS:  # by day, every day becomes a row
+            raise HTTPException(400, f"range is {days} days, at most {MAX_DAYS} allowed")
         # maxOrNull: plain max() over no rows gives 1970-01-01 in ClickHouse, not NULL.
         as_of = query("data_as_of", f"SELECT maxOrNull(loaded_at) FROM {database}.fct_ad_daily WHERE account_id = %(account)s",
                       account=account_id).first_row[0]
         if as_of is None:
             raise HTTPException(404, f"account {account_id!r} not found")
         as_of = as_of.replace(tzinfo=timezone.utc)  # driver returns naive UTC; without a zone browsers read local time
-        rows = query("cpa_by_ad", f"""
-            SELECT platform, campaign_id, ad_id,
+        cols = ", ".join(GROUP_COLUMNS[group_by])
+        # By day, WITH FILL adds the days that have no rows (zeros), so a chart gets one point per day.
+        order = "day WITH FILL FROM toDate(%(start)s) TO toDate(%(end)s) + 1" if group_by == "day" else cols
+        rows = query(f"cpa_by_{group_by}", f"""
+            SELECT {cols},
                    sum(impressions) AS impressions, sum(clicks) AS clicks, sum(cost) AS cost, sum(cv) AS cv
             FROM {database}.fct_ad_daily
             WHERE account_id = %(account)s AND day BETWEEN %(start)s AND %(end)s
-            GROUP BY platform, campaign_id, ad_id
-            ORDER BY platform, campaign_id, ad_id""",
+            GROUP BY {cols}
+            ORDER BY {order}""",
             account=account_id, start=start, end=end).named_results()
-        ads = [{**r, "cost": int(r["cost"]), "cpa": cpa(r["cost"], r["cv"])} for r in rows]
-        totals = {k: sum(a[k] for a in ads) for k in ("impressions", "clicks", "cost", "cv")}
-        return {"account_id": account_id, "start": start, "end": end, "data_as_of": as_of,
-                "totals": {**totals, "cpa": cpa(totals["cost"], totals["cv"])}, "ads": ads}
+        out = [{**r, "cost": int(r["cost"]), "cpa": cpa(r["cost"], r["cv"])} for r in rows]
+        totals = {k: sum(r[k] for r in out) for k in ("impressions", "clicks", "cost", "cv")}
+        return {"account_id": account_id, "start": start, "end": end, "data_as_of": as_of, "group_by": group_by,
+                "totals": {**totals, "cpa": cpa(totals["cost"], totals["cv"])}, "rows": out}
 
     return app
