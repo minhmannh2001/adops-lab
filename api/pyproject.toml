@@ -1,0 +1,23 @@
+[project]
+name = "adops-api"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "adops-ingest",
+    "clickhouse-connect>=1.14.0",
+    "fastapi>=0.169.1",
+    "opentelemetry-instrumentation-fastapi>=0.67b2",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[tool.uv.sources]
+adops-ingest = { path = "../ingest", editable = true }
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

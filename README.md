@@ -30,6 +30,8 @@ make down    # stop
 | OTLP | gRPC :4317, HTTP :4318 | none |
 | fake-ads (fake Google Ads API) | http://localhost:8080/docs | none |
 | Airflow UI | http://localhost:8081 | none (everyone is admin, local only) |
+| Dashboard (React) | http://localhost:5173 | none |
+| API (FastAPI) | http://localhost:8090/docs | none |
 
 ## fake-ads
 
@@ -144,9 +146,22 @@ uv run dbt docs generate --profiles-dir . && uv run dbt docs serve --profiles-di
 
 Checked by hand (28/12/2026): a DAG run with all 6 tasks green; after inserting a row with clicks > impressions, `dbt_test` failed on `fct_ad_daily_clicks_within_impressions` and `run_rules` did not run (`upstream_failed`). `dbt docs` shows `ad_stats_daily → stg_ad_stats → fct_ad_daily → mart_cpa_daily`.
 
+## Dashboard (API + React)
+
+- **API** (`api/`, FastAPI, host port 8090 because 8000 is often taken):
+  - `GET /api/accounts`: accounts found in `fct_ad_daily`.
+  - `GET /api/accounts/{id}/cpa?start=YYYY-MM-DD&end=YYYY-MM-DD`: totals and one row per ad, plus `data_as_of` (latest `loaded_at` of that account, with its timezone).
+  - Reads `fct_ad_daily` and sums over the range first, then divides: `cpa = round(cost / cv)`, `null` when cv = 0. A per-range CPA cannot be precomputed in dbt; `cpa()` in `adops_api/app.py` is the one place it is divided.
+  - Money is integer yen. `start` after `end` gives 400; an account with no rows gives 404. Both with a clear `detail`.
+  - Traces: FastAPI auto-instrumentation (HTTP span) plus a `clickhouse <name>` span per query, service `adops-api`. Telemetry comes from the shared helper in `adops_ingest.telemetry`.
+- **Web** (`web/`, React + Vite + TypeScript): account picker, date range (native date inputs), totals, table per ad, "Dữ liệu cập nhật đến … (JST)". CPA `null` shows "—". In compose it is a static build behind nginx, which forwards `/api` to the API (same origin, no CORS). For UI work: `cd web && npm run dev` (Vite proxies `/api` to localhost:8090).
+- **Gotchas found here.**
+  - clickhouse-connect returns naive datetimes. Sent without a zone, a browser in Tokyo reads them as local time, 9 hours off. The API marks them UTC.
+  - `max()` over no rows in ClickHouse returns 1970-01-01, not NULL. Use `maxOrNull()`.
+
 ## Tests
 
-`make test` runs the fake-ads and ingest suites and the dbt unit tests. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
+`make test` runs the fake-ads, ingest and API suites and the dbt unit tests. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
 
 ## Notes
 

@@ -68,6 +68,20 @@ services:
       JOB_POLLS: ${JOB_POLLS:-2}      # Meta report jobs say "Job Running" this many times first
     ports: ["8080:8080"]
 
+  api:
+    build: { context: ., dockerfile: api/Dockerfile }
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    environment:
+      CLICKHOUSE_HOST: clickhouse
+      OTLP_ENDPOINT: http://lgtm:4318
+    ports: ["8090:8000"]   # 8000 is often taken on dev machines
+
+  web:
+    build: ./web
+    depends_on: [api]
+    ports: ["5173:80"]
+
   airflow:
     # api-server + scheduler + dag-processor + triggerer in one container (dev only).
     build: { context: ., dockerfile: airflow/Dockerfile }

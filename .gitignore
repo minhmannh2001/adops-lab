@@ -6,3 +6,5 @@ node_modules/
 dbt/target/
 dbt/logs/
 dbt/.user.yml
+web/dist/
+*.egg-info/
