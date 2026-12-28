@@ -53,10 +53,16 @@ class ResilientHttp:
         return min(self.max_delay, self.base_delay * 2 ** (attempt - 1)) * self.rng()
 
     def post(self, url: str, *, limit_key: str = "", **kw) -> httpx.Response:
+        return self.request("POST", url, limit_key=limit_key, **kw)
+
+    def get(self, url: str, *, limit_key: str = "", **kw) -> httpx.Response:
+        return self.request("GET", url, limit_key=limit_key, **kw)
+
+    def request(self, method: str, url: str, *, limit_key: str = "", **kw) -> httpx.Response:
         for attempt in range(1, self.max_attempts + 1):
             self._wait_for_token(limit_key)
             try:
-                res = self.http.post(url, **kw)
+                res = self.http.request(method, url, **kw)
             except httpx.TransportError as e:  # timeout, connection reset: no response at all
                 _errors.add(1, {"status": "transport"})
                 if attempt == self.max_attempts:

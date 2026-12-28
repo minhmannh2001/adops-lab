@@ -63,6 +63,7 @@ services:
       FAKE_ADS_SEED: "42"
       FAIL_RATE: ${FAIL_RATE:-0}      # e.g. FAIL_RATE=0.3 make up
       RATE_LIMIT: ${RATE_LIMIT:-0}    # calls/second per account, 0 = unlimited
+      JOB_POLLS: ${JOB_POLLS:-2}      # Meta report jobs say "Job Running" this many times first
     ports: ["8080:8080"]
 
 volumes:

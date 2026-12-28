@@ -34,24 +34,33 @@ make down    # stop
 
 A fake ad platform API built on a deterministic generator: the same `FAKE_ADS_SEED` always gives the same numbers.
 
-- **Accounts:** 3 accounts, 48 ads. Two Google customers, `1112223333` and `4445556666`; one Meta account, `act_7778889999` (its endpoints come in issue #5).
+- **Accounts:** 3 accounts, 48 ads. Two Google customers, `1112223333` and `4445556666`; one Meta account, `act_7778889999`.
 - **Ads that never convert:** the first ad of the first campaign in each account (`...-c1-a1`) spends money but never converts, so its CPA is undefined.
 - **Google endpoint:** `POST /v18/customers/{id}/googleAds:search` with body `{query, pageSize, pageToken}`.
   - Only the `segments.date BETWEEN '...' AND '...'` part of the query is read.
   - Cost comes in `costMicros`. Like the real API, int64 fields are JSON strings.
+- **Meta endpoints (async insights report):**
+  - Flow: `POST /v21.0/{act_id}/insights` returns a `report_run_id`; `GET /v21.0/{run_id}` returns its status; when the status is `Job Completed`, `GET /v21.0/{run_id}/insights?limit=&after=` returns the rows, paged by cursor.
+  - Every number is a string, and `spend` is in yen (no micros).
+  - Conversions come in `actions[]`. Only `purchase` counts. An ad without purchases has no `purchase` entry at all.
 - **Injected faults:** both are set when the stack starts, e.g. `FAIL_RATE=0.3 RATE_LIMIT=3 docker compose up -d --wait fake-ads`.
   - `FAIL_RATE`: the share of calls answered with HTTP 500.
   - `RATE_LIMIT`: calls per second per account. Over the limit the answer is 429 with `Retry-After`.
+  - `JOB_POLLS` (2 in compose, 0 in tests): how many status checks answer `Job Running` before a Meta report job completes.
   - With a rate limit set, every response carries `X-Quota-Usage` (percent of this second's quota used, similar to Meta's usage header).
 
-## Ingest (Google)
+## Ingest (Google, Meta)
 
-Fetches one account and one day from fake-ads, saves the raw JSON to S3, then upserts into ClickHouse.
+Fetches one account and one day from fake-ads, saves the raw JSON to S3, then upserts into ClickHouse. Both platforms go into the same table.
 
 ```bash
 cd ingest
 uv run python -m adops_ingest google 1112223333 2026-12-01
+uv run python -m adops_ingest meta act_7778889999 2026-12-01
 ```
+
+- **Platforms:** registered in `adops_ingest/platforms.py`. Adding a platform means writing an adapter (`platform`, `fetch_raw`, `normalize`) and registering it there; the CLI, pipeline and warehouse do not change.
+- **Meta adapter:** creates the report job, polls it every 2 s (`meta report job` span, with the number of polls), and gives up with `ReportJobError` if the job fails or takes longer than 300 s. Then it follows the `after` cursors.
 
 - **Raw:** `s3://raw/google/acc=<id>/date=<day>/run=<ts>-<id>.json`. Each run writes a new object and old ones are never overwritten, so any day can be re-parsed without calling the API.
 - **Warehouse:** `adops.ad_stats_daily` uses `ReplacingMergeTree(loaded_at)` keyed on (platform, account, ad, day).

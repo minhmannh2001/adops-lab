@@ -30,3 +30,24 @@ def test_every_run_keeps_its_own_raw_object(deps, s3):
     keys = {o["Key"] for o in client.list_objects_v2(Bucket=bucket, Prefix=prefix)["Contents"]}
     assert first != second
     assert keys == {first, second}
+
+
+def test_meta_and_google_land_in_the_same_table(ch, s3):
+    from fastapi.testclient import TestClient
+
+    from adops_ingest.platforms import ADAPTERS
+    from adops_ingest.raw_store import RawStore
+    from adops_ingest.resilient_http import ResilientHttp
+    from adops_ingest.warehouse import Warehouse
+
+    wh = Warehouse(*ch)
+    wh.create_schema()
+    raw = RawStore(*s3)
+    http = ResilientHttp(TestClient(fake_ads.app))
+    for platform, account in [("google", ACCOUNT), ("meta", "act_7778889999")]:
+        ingest(account, DAY, adapter=ADAPTERS[platform](http, base_url=""), raw=raw, wh=wh)
+
+    assert wh.count("google", ACCOUNT, DAY) == 18
+    assert wh.count("meta", "act_7778889999", DAY) == 12
+    meta_cost = sum(s.cost_jpy for s in generate(fake_ads.SEED, "act_7778889999", DAY))
+    assert wh.total_cost_jpy("meta", "act_7778889999", DAY) == meta_cost

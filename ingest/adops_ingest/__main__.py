@@ -1,4 +1,4 @@
-"""CLI: python -m adops_ingest google <account_id> <YYYY-MM-DD>"""
+"""CLI: python -m adops_ingest <google|meta> <account_id> <YYYY-MM-DD>"""
 import argparse
 import os
 from datetime import date
@@ -7,14 +7,12 @@ import boto3
 import clickhouse_connect
 import httpx
 
-from adops_ingest.google import GoogleAdapter
 from adops_ingest.pipeline import ingest
+from adops_ingest.platforms import ADAPTERS
 from adops_ingest.raw_store import RawStore
 from adops_ingest.resilient_http import ResilientHttp
 from adops_ingest.telemetry import setup_telemetry
 from adops_ingest.warehouse import Warehouse
-
-ADAPTERS = {"google": GoogleAdapter}
 
 
 def main():
@@ -36,8 +34,8 @@ def main():
         with httpx.Client(timeout=30) as http:
             # Client limit kept below the platform's so the token bucket, not 429s, paces us.
             resilient = ResilientHttp(http, rate=float(env("API_RATE_PER_ACCOUNT", "2")), burst=2)
-            adapter = ADAPTERS[args.platform](resilient, base_url=env("FAKE_ADS_URL", "http://localhost:8080"),
-                                              page_size=int(env("PAGE_SIZE", "10000")))
+            extra = {"page_size": int(env("PAGE_SIZE"))} if env("PAGE_SIZE") else {}  # else each adapter's default
+            adapter = ADAPTERS[args.platform](resilient, base_url=env("FAKE_ADS_URL", "http://localhost:8080"), **extra)
             ingest(args.account_id, args.day, adapter=adapter, raw=RawStore(s3, env("S3_BUCKET", "raw")), wh=wh)
     finally:
         for p in providers:

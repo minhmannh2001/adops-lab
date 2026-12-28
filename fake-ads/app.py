@@ -1,4 +1,5 @@
 """fake-ads: imitates the shape of ad platform APIs, backed by generator.py."""
+import base64
 import math
 import os
 import random
@@ -23,6 +24,8 @@ class Faults:
     """Injected failures. Set from env at start; tests swap app.state.faults."""
     fail_rate: float = 0.0  # share of calls answered with HTTP 500
     rate_limit: int = 0     # calls per second per path (path holds the account); 0 = unlimited
+    job_polls: int = 0      # Meta report jobs answer "Job Running" this many times before finishing
+    job_fail: bool = False  # ...and then finish as "Job Failed" instead of "Job Completed"
     seed: int | None = None
     clock: Callable[[], float] = time.monotonic
     rng: random.Random = field(init=False)
@@ -42,7 +45,8 @@ class Faults:
 
 
 app.state.faults = Faults(fail_rate=float(os.environ.get("FAIL_RATE", "0")),
-                          rate_limit=int(os.environ.get("RATE_LIMIT", "0")))
+                          rate_limit=int(os.environ.get("RATE_LIMIT", "0")),
+                          job_polls=int(os.environ.get("JOB_POLLS", "0")))
 
 
 @app.middleware("http")
@@ -104,3 +108,78 @@ def _google_row(s):
             "conversions": s.conversions,
         },
     }
+
+
+# --- Meta: async insights report jobs --------------------------------------------------
+
+app.state.jobs = {}  # report_run_id -> {"account_id", "since", "until"}
+
+
+class TimeRange(BaseModel):
+    since: date
+    until: date
+
+
+class InsightsRequest(BaseModel):
+    level: str = "ad"
+    time_range: TimeRange
+    fields: list[str] = []
+
+
+@app.post("/v21.0/{account_id}/insights")
+def meta_create_report(account_id: str, req: InsightsRequest):
+    if account_id not in {ad.account_id for ad in catalog() if ad.platform == "meta"}:
+        raise HTTPException(404, f"ad account {account_id} not found")
+    run_id = str(len(app.state.jobs) + 1_000_000)
+    app.state.jobs[run_id] = {"account_id": account_id, "since": req.time_range.since,
+                              "until": req.time_range.until, "polls": 0}
+    return {"report_run_id": run_id}
+
+
+def _job(run_id: str) -> dict:
+    if run_id not in app.state.jobs:
+        raise HTTPException(404, f"report run {run_id} not found")
+    return app.state.jobs[run_id]
+
+
+@app.get("/v21.0/{run_id}")
+def meta_report_status(run_id: str):
+    job = _job(run_id)
+    job["polls"] += 1
+    needed = app.state.faults.job_polls
+    if job["polls"] <= needed:
+        return {"id": run_id, "async_status": "Job Running",
+                "async_percent_completion": round(100 * (job["polls"] - 1) / needed)}
+    if app.state.faults.job_fail:
+        return {"id": run_id, "async_status": "Job Failed", "async_percent_completion": 0}
+    return {"id": run_id, "async_status": "Job Completed", "async_percent_completion": 100}
+
+
+@app.get("/v21.0/{run_id}/insights")
+def meta_report_results(run_id: str, limit: int = 500, after: str | None = None):
+    job = _job(run_id)
+    days = (job["until"] - job["since"]).days + 1
+    stats = [s for i in range(days) for s in generate(SEED, job["account_id"], job["since"] + timedelta(days=i))]
+    # Cursors are opaque to clients; here they just encode an offset.
+    offset = int(base64.urlsafe_b64decode(after)) if after else 0
+    body = {"data": [_meta_row(s) for s in stats[offset:offset + limit]]}
+    if offset + limit < len(stats):
+        cursor = base64.urlsafe_b64encode(str(offset + limit).encode()).decode()
+        body["paging"] = {"cursors": {"after": cursor},
+                          "next": f"/v21.0/{run_id}/insights?limit={limit}&after={cursor}"}
+    return body
+
+
+def _meta_row(s):
+    # Meta sends every number as a string; spend is in account currency (yen), not micros.
+    actions = []
+    if s.clicks:
+        actions.append({"action_type": "link_click", "value": str(s.clicks)})
+    if s.conversions:  # no purchases means no "purchase" entry at all, not value "0"
+        actions.append({"action_type": "purchase", "value": f"{s.conversions:g}"})
+    row = {"campaign_id": s.campaign_id, "ad_id": s.ad_id,
+           "date_start": s.day.isoformat(), "date_stop": s.day.isoformat(),
+           "impressions": str(s.impressions), "clicks": str(s.clicks), "spend": str(s.cost_jpy)}
+    if actions:
+        row["actions"] = actions
+    return row
