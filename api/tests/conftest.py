@@ -69,3 +69,11 @@ def pg():
 @pytest.fixture
 def ops_api(ch, pg):
     return TestClient(create_app(*ch, pg=pg))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def tracing():
+    """A real (exporter-less) tracer provider, so request spans have trace ids to store."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    trace.set_tracer_provider(TracerProvider())

@@ -11,17 +11,24 @@ const fmt = (v: string) => (/^\d+$/.test(v) ? `¥${Number(v).toLocaleString('ja-
 const reasonText = (r: Proposal['reason']) =>
   `${r.metric.toUpperCase()} ${r.window_days} ngày đến ${r.window_end} = ${r.actual.toLocaleString('ja-JP')} ${r.op} ${r.threshold.toLocaleString('ja-JP')}`
 
-// Read-only for now: Approve/Reject come with the executor (#12).
 export default function Proposals() {
   const [status, setStatus] = useState('PROPOSED')
   const [rows, setRows] = useState<Proposal[]>([])
+  const [reload, setReload] = useState(0)
+  const [error, setError] = useState('')
+
+  async function decide(id: number, verb: 'approve' | 'reject') {
+    const res = await fetch(`/api/proposals/${id}/${verb}`, { method: 'POST' })
+    setError(res.ok ? '' : `${verb} #${id}: ${(await res.json()).detail}`)
+    setReload((n) => n + 1)
+  }
 
   useEffect(() => {
     let ignore = false
     const q = status ? `?status=${status}` : ''
     fetch(`/api/proposals${q}`).then((r) => r.json()).then((list: Proposal[]) => { if (!ignore) setRows(list) })
     return () => { ignore = true }
-  }, [status])
+  }, [status, reload])
 
   return (
     <section>
@@ -33,15 +40,20 @@ export default function Proposals() {
         </label>
       </div>
       <p className="as-of">{rows.length} đề xuất</p>
+      {error && <p className="error">{error}</p>}
       <table>
         <thead>
-          <tr><th>Ad</th><th>Hành động</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Rule</th><th>Trạng thái</th></tr>
+          <tr><th>Ad</th><th>Hành động</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Rule</th><th>Trạng thái</th><th></th></tr>
         </thead>
         <tbody>
           {rows.map((p) => (
             <tr key={p.id}>
               <td>{p.ad_id}</td><td>{p.action}</td><td>{fmt(p.before_value)}</td><td>{fmt(p.after_value)}</td>
               <td>{reasonText(p.reason)}</td><td>#{p.rule_id}</td><td>{p.status}</td>
+              <td>{p.status === 'PROPOSED' && <>
+                <button onClick={() => decide(p.id, 'approve')}>Approve</button>{' '}
+                <button onClick={() => decide(p.id, 'reject')}>Reject</button>
+              </>}</td>
             </tr>
           ))}
         </tbody>

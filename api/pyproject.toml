@@ -8,6 +8,7 @@ dependencies = [
     "clickhouse-connect>=1.14.0",
     "fastapi>=0.169.1",
     "opentelemetry-instrumentation-fastapi>=0.67b2",
+    "opentelemetry-instrumentation-psycopg>=0.49b0",
     "uvicorn[standard]>=0.58.0",
 ]
 

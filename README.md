@@ -181,7 +181,7 @@ Checked by hand (28/12/2026): a DAG run with all 6 tasks green; after inserting 
 - **Store** (`store.py`, Postgres, psycopg 3): rules (`spec` jsonb) and actions. A proposal's `idempotency_key` is `rule:platform:ad:window_end` with a UNIQUE constraint, inserted with `ON CONFLICT DO NOTHING`: re-running a day adds nothing. Status `PROPOSED`, or `DRY_RUN` for dry-run rules.
 - **Migrations:** numbered SQL files in `adops_rules/migrations/` (package data), applied by `migrate()` and tracked in `schema_migrations`. The compose `migrate` service runs them once (`python -m adops_rules.store`); `api` and `airflow` wait for it to finish (`service_completed_successfully`) and never run DDL themselves. Tests migrate their own throwaway DB.
 - **`evaluate_rules`** (DAG task, after `dbt_test`): reads `fct_ad_daily` for the longest window, ad state from fake-ads (`GET /_state/ads?account_id=`: status and daily budget per ad), rules from Postgres, saves proposals. The window ends on the run's day.
-- **API:** `POST /api/rules` (422 outside the allow-list), `GET /api/rules`, `PATCH /api/rules/{id}` `{"enabled": false}`, `GET /api/proposals?status=`. **Web:** "Đề xuất" tab, read-only (Approve/Reject in #12).
+- **API:** `POST /api/rules` (422 outside the allow-list), `GET /api/rules`, `PATCH /api/rules/{id}` `{"enabled": false}`, `GET /api/proposals?status=`, `POST /api/proposals/{id}/approve|reject`. **Web:** "Đề xuất" tab with Approve / Reject on PROPOSED rows.
 
 ```bash
 curl -X POST localhost:8090/api/rules -H 'Content-Type: application/json' -d '{"name": "CPA 7 ngày > 8,000 thì dừng",
@@ -191,6 +191,20 @@ curl -X POST localhost:8090/api/rules -H 'Content-Type: application/json' -d '{"
 - **Known risk:** recent days still miss late conversions, so their CPA looks too high and a CPA rule can pause a good ad (seen here: CPA 274,557 on an ad whose conversions had not arrived). Mitigations: `min_cv`, or end the window a few days back. Not done yet.
 
 Checked by hand (28/12/2026): two rules (pause at CPA > 8,000; dry-run +20% budget at CPA < 3,000), DAG run with `lookback_days: 0` → 17 PROPOSED + 3 DRY_RUN; a second run for the same day → `new_proposals: 0`, still 20. A rule with `metric: roas` → 422.
+
+## Approve → executor (`adops_rules/executor.py`, compose service `executor`)
+
+```
+PROPOSED ──approve──► APPROVED ──claim──► EXECUTING ──ok──► DONE
+    └─reject──► REJECTED                       └─error──► FAILED   (retry / UNKNOWN / reconcile: #14)
+```
+
+- **Approve / Reject** only move a PROPOSED action (`UPDATE ... WHERE status = 'PROPOSED'`). Repeating one is a no-op that returns the current row (double click, network retry); approving a REJECTED or DRY_RUN action is 409. Approve stores the request's W3C `traceparent` on the row.
+- **Executor:** its own process (not Airflow). `run_once` claims one APPROVED action with `FOR UPDATE SKIP LOCKED` (parallel executors never take the same row), commits EXECUTING with a 30 s lease before calling the platform, sends an absolute change (`{"status": "PAUSED"}` / `{"daily_budget": 12000}`, never a percentage) with the action's `Idempotency-Key`, then marks DONE. Polls every second when idle.
+- **One trace across the queue:** the executor starts `execute action` as a child of the stored `traceparent`, so Tempo shows API → Postgres UPDATE → executor → fake-ads call → Postgres in one trace. The trace starts at the API (no browser OTel SDK). The executor's Postgres span is manual: auto-instrumenting psycopg there would add a root trace per idle poll.
+- **fake-ads writes:** `POST /_state/ads/{ad_id}` (absolute values only, 422 otherwise), `GET /_state/writes` (every write received, for counting real calls). One shape for both platforms; real Google and Meta differ.
+
+Checked by hand (28/12/2026): double-click Approve on one proposal → one fake-ads write, action DONE, ad PAUSED; Reject on another → no write, approving it afterwards → 409; the Tempo trace of the click holds the executor and fake-ads spans.
 
 ## Tests
 

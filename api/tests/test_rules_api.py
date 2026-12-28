@@ -32,3 +32,25 @@ def test_proposals_list_shows_reason_and_before_after(ops_api, pg):
     [p] = ops_api.get("/api/proposals", params={"status": "PROPOSED"}).json()
     assert (p["ad_id"], p["before_value"], p["after_value"], p["reason"]["actual"]) == ("G1", "ACTIVE", "PAUSED", 15000)
     assert ops_api.get("/api/proposals", params={"status": "DONE"}).json() == []
+
+
+def _proposal(ops_api, pg) -> int:
+    from adops_rules.store import list_actions, list_rules
+    ops_api.post("/api/rules", json=CPA_RULE)
+    days = [AdDay("google", "hana", "G1", date(2026, 12, 7), 60000, 4)]
+    save_proposals(pg, evaluate(list_rules(pg), days, {"G1": AdState("ACTIVE", 10000)}, date(2026, 12, 7)))
+    return list_actions(pg)[0]["id"]
+
+
+def test_approve_is_repeatable_and_stores_the_trace_of_the_click(ops_api, pg):
+    action_id = _proposal(ops_api, pg)
+    tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+    first = ops_api.post(f"/api/proposals/{action_id}/approve", headers={"traceparent": tp})
+    again = ops_api.post(f"/api/proposals/{action_id}/approve")
+
+    assert (first.status_code, first.json()["status"]) == (200, "APPROVED")
+    assert (again.status_code, again.json()["status"]) == (200, "APPROVED")
+    assert first.json()["traceparent"].startswith("00-0af7651916cd43dd8448eb211c80319c-")  # same trace
+    assert ops_api.post(f"/api/proposals/{action_id}/reject").status_code == 409
+    assert ops_api.post("/api/proposals/999/approve").status_code == 404

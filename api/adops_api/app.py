@@ -7,7 +7,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from adops_rules import store
-from opentelemetry import trace
+from opentelemetry import propagate, trace
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
 tracer = trace.get_tracer(__name__)
 
@@ -95,4 +96,24 @@ def create_app(ch, database: str = "adops", pg=None) -> FastAPI:
     def proposals(status: str | None = None):
         return store.list_actions(pg, status)
 
+    def transition(fn, action_id: int, **kw):
+        try:
+            row = fn(pg, action_id, **kw)
+        except store.Conflict as e:  # e.g. approving a rejected action
+            raise HTTPException(409, str(e))
+        if row is None:
+            raise HTTPException(404, f"action {action_id} not found")
+        return row
+
+    @app.post("/api/proposals/{action_id}/approve")
+    def approve(action_id: int):
+        carrier = {}
+        propagate.inject(carrier)  # this request's trace; the executor continues it later
+        return transition(store.approve, action_id, traceparent=carrier.get("traceparent"))
+
+    @app.post("/api/proposals/{action_id}/reject")
+    def reject(action_id: int):
+        return transition(store.reject, action_id)
+
+    FastAPIInstrumentor.instrument_app(app)
     return app

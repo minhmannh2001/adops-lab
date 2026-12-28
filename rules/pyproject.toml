@@ -3,6 +3,7 @@ name = "adops-rules"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
+    "adops-ingest",
     "opentelemetry-api>=1.28",
     "psycopg[binary]>=3.3.11",
     "pydantic>=2.14.4",
@@ -10,13 +11,17 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "fastapi>=0.115",
     "pytest>=9.2.0",
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "../fake-ads"]
 markers = ["integration: needs the compose stack (make up)"]
 
 [tool.setuptools.package-data]
 # Migrations ship inside the package; without this a non-editable install drops the .sql files.
 adops_rules = ["migrations/*.sql"]
+
+[tool.uv.sources]
+adops-ingest = { path = "../ingest", editable = true }

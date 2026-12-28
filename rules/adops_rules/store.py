@@ -54,6 +54,34 @@ def save_proposals(conn, proposals: list[Proposal]) -> int:
     return new
 
 
+class Conflict(Exception):
+    """The action is in a state the requested transition cannot start from."""
+
+
+def _transition(conn, action_id: int, to: str, done: set[str], **extra) -> dict | None:
+    """PROPOSED -> `to`. Repeating it (already in `done`) changes nothing: double clicks are harmless."""
+    sets = "".join(f", {k} = %({k})s" for k in extra)
+    with conn.cursor(row_factory=dict_row) as cur:
+        row = cur.execute(f"UPDATE actions SET status = %(to)s, updated_at = now(){sets} "
+                          "WHERE id = %(id)s AND status = 'PROPOSED' RETURNING *",
+                          {"to": to, "id": action_id, **extra}).fetchone()
+        if row:
+            return row
+        row = cur.execute("SELECT * FROM actions WHERE id = %s", (action_id,)).fetchone()
+    if row and row["status"] not in done:
+        raise Conflict(f"action {action_id} is {row['status']}")
+    return row
+
+
+def approve(conn, action_id: int, traceparent: str | None = None) -> dict | None:
+    """None if the action does not exist; Conflict if it was rejected or is a dry run."""
+    return _transition(conn, action_id, "APPROVED", {"APPROVED", "EXECUTING", "DONE"}, traceparent=traceparent)
+
+
+def reject(conn, action_id: int) -> dict | None:
+    return _transition(conn, action_id, "REJECTED", {"REJECTED"})
+
+
 def list_actions(conn, status: str | None = None) -> list[dict]:
     with conn.cursor(row_factory=dict_row) as cur:
         return cur.execute("SELECT * FROM actions WHERE %(s)s::text IS NULL OR status = %(s)s ORDER BY id DESC",

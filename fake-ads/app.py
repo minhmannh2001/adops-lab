@@ -8,11 +8,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from generator import catalog, generate
 
@@ -30,15 +31,53 @@ class FakeToday(BaseModel):
     date: date | None
 
 
+# Ad changes made through the write endpoint, in memory: ad_id -> {"status": ..., "daily_budget": ...}.
+app.state.ads = {}
+app.state.writes = []  # every write received, in order, so tests and demos can count real calls
+
+
+def _initial(ad_id: str) -> dict:
+    # ponytail: budgets live on ads here; Google puts them on campaigns, Meta on ad sets.
+    return {"status": "ACTIVE", "daily_budget": random.Random(f"{SEED}:{ad_id}:budget").randint(5, 50) * 1000}
+
+
 @app.get("/_state/ads")
 def ad_state(account_id: str):
-    """Current status and daily budget per ad. Write endpoints that change them come with the executor (#12)."""
+    """Current status and daily budget per ad."""
     ads = [ad for ad in catalog() if ad.account_id == account_id]
     if not ads:
         raise HTTPException(404, f"account {account_id} not found")
-    # ponytail: budgets live on ads here; Google puts them on campaigns, Meta on ad sets.
-    return [{"ad_id": ad.ad_id, "status": "ACTIVE",
-             "daily_budget": random.Random(f"{SEED}:{ad.ad_id}:budget").randint(5, 50) * 1000} for ad in ads]
+    return [{"ad_id": ad.ad_id, **_initial(ad.ad_id), **app.state.ads.get(ad.ad_id, {})} for ad in ads]
+
+
+class AdChange(BaseModel):
+    """Absolute values only ("set budget to 12,000"): a retried call lands on the same state."""
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["ACTIVE", "PAUSED"] | None = None
+    daily_budget: int | None = Field(None, gt=0)
+
+    @model_validator(mode="after")
+    def not_empty(self):
+        if self.status is None and self.daily_budget is None:
+            raise ValueError("nothing to change")
+        return self
+
+
+@app.post("/_state/ads/{ad_id}")
+def change_ad(ad_id: str, change: AdChange, idempotency_key: str | None = Header(None)):
+    """One write endpoint for both platforms; real Google and Meta each have their own shape."""
+    if ad_id not in {ad.ad_id for ad in catalog()}:
+        raise HTTPException(404, f"ad {ad_id} not found")
+    diff = change.model_dump(exclude_none=True)
+    app.state.ads[ad_id] = {**app.state.ads.get(ad_id, {}), **diff}
+    app.state.writes.append({"ad_id": ad_id, "change": diff, "idempotency_key": idempotency_key,
+                             "at": datetime.now(ZoneInfo("UTC")).isoformat()})
+    return {"ad_id": ad_id, **_initial(ad_id), **app.state.ads[ad_id]}
+
+
+@app.get("/_state/writes")
+def writes():
+    return app.state.writes
 
 
 @app.put("/_fake/today")

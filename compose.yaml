@@ -89,6 +89,19 @@ services:
       OTLP_ENDPOINT: http://lgtm:4318
     ports: ["8090:8000"]   # 8000 is often taken on dev machines
 
+  executor:
+    # Separate process from Airflow: claims APPROVED actions from Postgres and applies them on fake-ads.
+    build: { context: ., dockerfile: api/Dockerfile }
+    command: ["/src/api/.venv/bin/python", "-m", "adops_rules.executor"]
+    healthcheck: { disable: true }   # the API image's healthcheck probes HTTP; the executor serves none
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      PG_DSN: postgresql://adops:adops@postgres:5432/adops
+      FAKE_ADS_URL: http://fake-ads:8080
+      OTLP_ENDPOINT: http://lgtm:4318
+    restart: unless-stopped
+
   web:
     build: ./web
     depends_on: [api]
