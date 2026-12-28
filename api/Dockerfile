@@ -1,7 +1,8 @@
-# Build context is the repo root: the API imports the shared telemetry helper from ../ingest.
+# Build context is the repo root: the API imports ../ingest (telemetry) and ../rules (rules, actions).
 FROM python:3.13-slim
 COPY --from=ghcr.io/astral-sh/uv:0.10 /uv /bin/uv
 COPY ingest /src/ingest
+COPY rules /src/rules
 WORKDIR /src/api
 COPY api/pyproject.toml api/uv.lock ./
 RUN uv sync --frozen --no-dev

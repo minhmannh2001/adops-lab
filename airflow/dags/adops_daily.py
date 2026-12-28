@@ -1,4 +1,4 @@
-"""Daily pipeline: plan -> fetch raw (one task per account x day) -> load -> dbt run -> dbt test -> rules.
+"""Daily pipeline: plan -> fetch raw (one task per account x day) -> load -> dbt run -> dbt test -> evaluate_rules.
 
 Thin layer: all logic lives in adops_ingest. The day comes from data_interval_start,
 never now(), so reruns, retries and backfills each process their own day.
@@ -82,11 +82,39 @@ def adops_daily():
                             max_active_tis_per_dag=1, retries=0)
 
     @task
-    def run_rules():
-        """Placeholder for #11. Default trigger rule: runs only if dbt_test passed."""
-        logging.getLogger(__name__).info("rules would run here (issue #11)")
+    def evaluate_rules(data_interval_start=None, dag_run=None) -> int:
+        """Runs only if dbt_test passed: rules never act on data that failed its checks."""
+        import os
 
-    load.expand(fetched=fetch.expand(job=plan())) >> dbt_run >> dbt_test >> run_rules()
+        import clickhouse_connect
+        import httpx
+        import psycopg
+        from adops_rules.engine import AdState
+        from adops_rules.job import evaluate_rules as run
+        from adops_ingest.planner import JST
+        from adops_ingest.telemetry import setup_telemetry
+
+        env = os.environ.get
+        providers = setup_telemetry("adops-airflow", otlp_endpoint=env("OTLP_ENDPOINT"), log_stream=sys.stdout)
+        start = data_interval_start or dag_run.run_after - timedelta(days=1)
+        window_end = start.astimezone(JST).date()  # same day the fetches of this run were for
+        ch = clickhouse_connect.get_client(host=env("CLICKHOUSE_HOST", "localhost"), username="adops", password="adops")
+
+        def ad_states(account_id: str) -> dict:
+            res = httpx.get(f"{env('FAKE_ADS_URL')}/_state/ads", params={"account_id": account_id}, timeout=30)
+            res.raise_for_status()
+            return {a["ad_id"]: AdState(a["status"], a["daily_budget"]) for a in res.json()}
+
+        try:
+            with psycopg.connect(env("PG_DSN"), autocommit=True) as pg:
+                new = run(ch, pg, ad_states, window_end)
+            logging.getLogger(__name__).info("rules evaluated", extra={"window_end": str(window_end), "new_proposals": new})
+            return new
+        finally:
+            for p in providers:
+                p.shutdown()
+
+    load.expand(fetched=fetch.expand(job=plan())) >> dbt_run >> dbt_test >> evaluate_rules()
 
 
 adops_daily()

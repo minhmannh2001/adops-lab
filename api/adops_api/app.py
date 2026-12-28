@@ -4,6 +4,9 @@ from typing import Literal
 
 import clickhouse_connect
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ValidationError
+
+from adops_rules import store
 from opentelemetry import trace
 
 tracer = trace.get_tracer(__name__)
@@ -26,7 +29,12 @@ MAX_DAYS = 366
 GROUP_COLUMNS = {"ad": ["platform", "campaign_id", "ad_id"], "campaign": ["platform", "campaign_id"], "day": ["day"]}
 
 
-def create_app(ch, database: str = "adops") -> FastAPI:
+class EnabledPatch(BaseModel):
+    enabled: bool
+
+
+def create_app(ch, database: str = "adops", pg=None) -> FastAPI:
+    """ch: ClickHouse (stats). pg: Postgres (rules, actions)."""
     app = FastAPI(title="Ad Ops Lab API")
 
     def query(name: str, sql: str, **params):
@@ -65,5 +73,26 @@ def create_app(ch, database: str = "adops") -> FastAPI:
         totals = {k: sum(r[k] for r in out) for k in ("impressions", "clicks", "cost", "cv")}
         return {"account_id": account_id, "start": start, "end": end, "data_as_of": as_of, "group_by": group_by,
                 "totals": {**totals, "cpa": cpa(totals["cost"], totals["cv"])}, "rows": out}
+
+    @app.post("/api/rules", status_code=201)
+    def create_rule(spec: dict):
+        try:
+            return store.create_rule(pg, spec)
+        except ValidationError as e:  # metric/op/action outside the allow-list
+            raise HTTPException(422, e.errors(include_url=False, include_input=False))
+
+    @app.get("/api/rules")
+    def rules():
+        return store.list_rules(pg)
+
+    @app.patch("/api/rules/{rule_id}")
+    def switch_rule(rule_id: int, body: EnabledPatch):
+        if (rule := store.set_enabled(pg, rule_id, body.enabled)) is None:
+            raise HTTPException(404, f"rule {rule_id} not found")
+        return rule
+
+    @app.get("/api/proposals")
+    def proposals(status: str | None = None):
+        return store.list_actions(pg, status)
 
     return app

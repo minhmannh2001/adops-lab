@@ -46,3 +46,26 @@ def row(ad_id, day, cost, cv, *, account="hana", campaign="c1", platform="google
 
 
 D1 = date(2026, 12, 1)
+
+
+@pytest.fixture
+def pg():
+    """A throwaway, migrated Postgres database."""
+    import psycopg
+    from adops_rules.store import migrate
+    try:
+        admin = psycopg.connect("postgresql://adops:adops@localhost:5432/adops", autocommit=True)
+    except psycopg.OperationalError as e:
+        pytest.skip(f"Postgres not reachable, run `make up`: {e}")
+    name = f"test_{uuid.uuid4().hex[:8]}"
+    admin.execute(f"CREATE DATABASE {name}")
+    conn = psycopg.connect(f"postgresql://adops:adops@localhost:5432/{name}", autocommit=True)
+    migrate(conn)
+    yield conn
+    conn.close()
+    admin.execute(f"DROP DATABASE {name}")
+
+
+@pytest.fixture
+def ops_api(ch, pg):
+    return TestClient(create_app(*ch, pg=pg))

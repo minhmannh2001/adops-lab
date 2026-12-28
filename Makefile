@@ -17,5 +17,6 @@ smoke:
 test:  # integration tests need `make up`
 	cd fake-ads && uv run pytest -q
 	cd ingest && uv run pytest -q
+	cd rules && uv run pytest -q
 	cd api && uv run pytest -q
 	cd dbt && uv run dbt run --profiles-dir . --target ci --empty -q && uv run dbt test --profiles-dir . --target ci --select test_type:unit

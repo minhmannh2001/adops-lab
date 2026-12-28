@@ -1,0 +1,70 @@
+"""Postgres side of rules and actions. Plain SQL; migrations are numbered files applied once."""
+from dataclasses import asdict
+from importlib.resources import files
+
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from adops_rules.engine import Proposal, Rule
+
+
+def migrate(conn) -> list[str]:
+    """Apply migrations/NNN_*.sql not yet in schema_migrations, in order. Safe to call from several processes."""
+    applied = []
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(4242)")  # API and DAG may start together
+        conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz DEFAULT now())")
+        done = {r[0] for r in conn.execute("SELECT name FROM schema_migrations")}
+        for f in sorted(files("adops_rules.migrations").iterdir(), key=lambda f: f.name):
+            if f.name.endswith(".sql") and f.name not in done:
+                conn.execute(f.read_text())
+                conn.execute("INSERT INTO schema_migrations (name) VALUES (%s)", (f.name,))
+                applied.append(f.name)
+    return applied
+
+
+def create_rule(conn, spec: dict) -> Rule:
+    """Validates before storing: a rule outside the allowed metrics/ops never reaches the table."""
+    Rule.model_validate({**spec, "id": 0})
+    rule_id = conn.execute("INSERT INTO rules (spec) VALUES (%s) RETURNING id", (Jsonb(spec),)).fetchone()[0]
+    return Rule.model_validate({**spec, "id": rule_id})
+
+
+def list_rules(conn) -> list[Rule]:
+    return [Rule.model_validate({**spec, "id": i}) for i, spec in conn.execute("SELECT id, spec FROM rules ORDER BY id")]
+
+
+def set_enabled(conn, rule_id: int, enabled: bool) -> Rule | None:
+    row = conn.execute("UPDATE rules SET spec = spec || jsonb_build_object('enabled', %s::boolean) WHERE id = %s "
+                       "RETURNING id, spec", (enabled, rule_id)).fetchone()
+    return Rule.model_validate({**row[1], "id": row[0]}) if row else None
+
+
+def save_proposals(conn, proposals: list[Proposal]) -> int:
+    """Insert new proposals; ones already stored (same idempotency key) are skipped. Returns how many were new."""
+    new = 0
+    for p in proposals:
+        row = asdict(p)
+        cur = conn.execute(
+            "INSERT INTO actions (idempotency_key, rule_id, platform, account_id, ad_id, action, before_value, "
+            "after_value, reason, status) VALUES (%(idempotency_key)s, %(rule_id)s, %(platform)s, %(account_id)s, "
+            "%(ad_id)s, %(action)s, %(before)s, %(after)s, %(reason)s, %(status)s) ON CONFLICT (idempotency_key) DO NOTHING",
+            {**row, "reason": Jsonb(row["reason"])})
+        new += cur.rowcount
+    return new
+
+
+def list_actions(conn, status: str | None = None) -> list[dict]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute("SELECT * FROM actions WHERE %(s)s::text IS NULL OR status = %(s)s ORDER BY id DESC",
+                           {"s": status}).fetchall()
+
+
+if __name__ == "__main__":
+    # The compose `migrate` service runs this once before the API and Airflow start.
+    import os
+
+    import psycopg
+
+    with psycopg.connect(os.environ["PG_DSN"], autocommit=True) as conn:
+        print("applied:", migrate(conn) or "nothing new")

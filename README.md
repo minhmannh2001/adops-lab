@@ -90,13 +90,13 @@ uv run python -m adops_ingest meta act_7778889999 2026-12-01
 
 ## Airflow (daily DAG)
 
-`adops_daily` in `airflow/dags/`: `plan` → `fetch` (one mapped task per account × day) → `load` (one per raw object) → `dbt_run` → `dbt_test` → `run_rules` (placeholder until #11). Thin layer: the logic is in `adops_ingest` (`planner.plan_jobs`, `pipeline`) and `dbt/`.
+`adops_daily` in `airflow/dags/`: `plan` → `fetch` (one mapped task per account × day) → `load` (one per raw object) → `dbt_run` → `dbt_test` → `evaluate_rules`. Thin layer: the logic is in `adops_ingest` (`planner.plan_jobs`, `pipeline`) and `dbt/`.
 
 - **Schedule:** `CronDataIntervalTimetable("0 0 * * *", Asia/Tokyo)`. A run covers one JST day and starts when that day ends.
 - **The day comes from `data_interval_start`, never `now()`.** Airflow gives it in UTC: the run for Dec 1 JST has `data_interval_start = 2026-11-30T15:00Z`. `plan_jobs` converts to JST before taking the date.
 - **Run ids use `run_after` (the interval end)**: `scheduled__2026-12-27T15:00:00+00:00` processes Dec 27 JST. `backfill create --dry-run` also lists `run_after`, not the logical date.
 - **Manual runs** (`airflow dags trigger` without `--logical-date`) have no data interval in Airflow 3; they process the last finished JST day before the trigger time (`run_after - 1 day`).
-- **dbt tasks:** `dbt_run` then `dbt_test` (data tests only; unit tests run in `make test`). One at a time across runs, since dbt rebuilds whole tables. `dbt_test` is never retried. If it fails, `run_rules` ends `upstream_failed` and does not run. dbt lives in its own venv in the image; the `dbt/` folder is mounted.
+- **dbt tasks:** `dbt_run` then `dbt_test` (data tests only; unit tests run in `make test`). One at a time across runs, since dbt rebuilds whole tables. `dbt_test` is never retried. If it fails, `evaluate_rules` ends `upstream_failed` and does not run. dbt lives in its own venv in the image; the `dbt/` folder is mounted.
 - **Params (run conf):** `account_id` (only this account; unknown ids fail before any API call), `lookback_days` (refetch the N previous days too).
 - **Lookback (late conversions):** by default each run refetches Meta's last 28 days and Google's last 14 (`planner.LOOKBACK_DAYS`): 29 + 15 + 15 = 59 fetch tasks per daily run. Newer loads win in `fct_ad_daily`, so old days' CV is updated without duplicate rows. **Backfills pass `lookback_days: 0`**, or a 7-day backfill becomes 7 × 29 Meta fetches.
 - **Catchup on**, `start_date` 2026-12-20 JST, `max_active_runs=2`, each task retried 2 times.
@@ -173,9 +173,28 @@ Checked by hand (28/12/2026): a DAG run with all 6 tasks green; after inserting 
   - clickhouse-connect returns naive datetimes. Sent without a zone, a browser in Tokyo reads them as local time, 9 hours off. The API marks them UTC.
   - `max()` over no rows in ClickHouse returns 1970-01-01, not NULL. Use `maxOrNull()`.
 
+## Rules → proposals (`rules/`, package `adops_rules`)
+
+- **Engine** (`engine.py`, pure, no I/O): `evaluate(rules, ad_days, ad_states, window_end)` sums each ad's cost and CV over the rule's window, then compares.
+  - Rule (pydantic): `metric` ∈ cpa / cost / cv, `op` ∈ > >= < <=, `threshold`, `window_days` (1–90), `min_cost`, `min_cv`, `action` = `{"type": "pause"}` or `{"type": "set_budget", "change_pct": 20}`, `enabled`, `dry_run`. Anything else is rejected; comparisons come from `operator`, never `eval`.
+  - CPA rules never act on an ad without conversions. Budget changes are proposed as absolute amounts (10,000 → 12,000).
+- **Store** (`store.py`, Postgres, psycopg 3): rules (`spec` jsonb) and actions. A proposal's `idempotency_key` is `rule:platform:ad:window_end` with a UNIQUE constraint, inserted with `ON CONFLICT DO NOTHING`: re-running a day adds nothing. Status `PROPOSED`, or `DRY_RUN` for dry-run rules.
+- **Migrations:** numbered SQL files in `adops_rules/migrations/` (package data), applied by `migrate()` and tracked in `schema_migrations`. The compose `migrate` service runs them once (`python -m adops_rules.store`); `api` and `airflow` wait for it to finish (`service_completed_successfully`) and never run DDL themselves. Tests migrate their own throwaway DB.
+- **`evaluate_rules`** (DAG task, after `dbt_test`): reads `fct_ad_daily` for the longest window, ad state from fake-ads (`GET /_state/ads?account_id=`: status and daily budget per ad), rules from Postgres, saves proposals. The window ends on the run's day.
+- **API:** `POST /api/rules` (422 outside the allow-list), `GET /api/rules`, `PATCH /api/rules/{id}` `{"enabled": false}`, `GET /api/proposals?status=`. **Web:** "Đề xuất" tab, read-only (Approve/Reject in #12).
+
+```bash
+curl -X POST localhost:8090/api/rules -H 'Content-Type: application/json' -d '{"name": "CPA 7 ngày > 8,000 thì dừng",
+  "metric": "cpa", "op": ">", "threshold": 8000, "window_days": 7, "min_cost": 10000, "min_cv": 1, "action": {"type": "pause"}}'
+```
+
+- **Known risk:** recent days still miss late conversions, so their CPA looks too high and a CPA rule can pause a good ad (seen here: CPA 274,557 on an ad whose conversions had not arrived). Mitigations: `min_cv`, or end the window a few days back. Not done yet.
+
+Checked by hand (28/12/2026): two rules (pause at CPA > 8,000; dry-run +20% budget at CPA < 3,000), DAG run with `lookback_days: 0` → 17 PROPOSED + 3 DRY_RUN; a second run for the same day → `new_proposals: 0`, still 20. A rule with `metric: roas` → 422.
+
 ## Tests
 
-`make test` runs the fake-ads, ingest and API suites and the dbt unit tests. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
+`make test` runs the fake-ads, ingest, rules and API suites and the dbt unit tests. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
 
 ## Notes
 

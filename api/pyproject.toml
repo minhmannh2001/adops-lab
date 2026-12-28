@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
     "adops-ingest",
+    "adops-rules",
     "clickhouse-connect>=1.14.0",
     "fastapi>=0.169.1",
     "opentelemetry-instrumentation-fastapi>=0.67b2",
@@ -12,6 +13,7 @@ dependencies = [
 
 [tool.uv.sources]
 adops-ingest = { path = "../ingest", editable = true }
+adops-rules = { path = "../rules", editable = true }
 
 [dependency-groups]
 dev = [

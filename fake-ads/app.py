@@ -30,6 +30,17 @@ class FakeToday(BaseModel):
     date: date | None
 
 
+@app.get("/_state/ads")
+def ad_state(account_id: str):
+    """Current status and daily budget per ad. Write endpoints that change them come with the executor (#12)."""
+    ads = [ad for ad in catalog() if ad.account_id == account_id]
+    if not ads:
+        raise HTTPException(404, f"account {account_id} not found")
+    # ponytail: budgets live on ads here; Google puts them on campaigns, Meta on ad sets.
+    return [{"ad_id": ad.ad_id, "status": "ACTIVE",
+             "daily_budget": random.Random(f"{SEED}:{ad.ad_id}:budget").randint(5, 50) * 1000} for ad in ads]
+
+
 @app.put("/_fake/today")
 def set_fake_today(body: FakeToday):
     """Not a real platform endpoint: pretend it is another day. null goes back to the real date."""
