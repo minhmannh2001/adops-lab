@@ -1,4 +1,4 @@
-.PHONY: up down reset smoke test
+.PHONY: up down reset smoke test reparse
 
 up:
 	docker compose up -d --wait
@@ -10,6 +10,11 @@ down:
 reset:
 	docker compose down -v
 	$(MAKE) up
+
+reparse:  # make reparse START=2026-12-21 END=2026-12-27 [ACCOUNT=act_7778889999]: raw (S3) -> ClickHouse -> dbt, no API call
+	docker compose exec airflow sh -c 'python -m adops_ingest.reparse $(START) $(END) $(if $(ACCOUNT),--account $(ACCOUNT)); rc=$$?; \
+	  cd /opt/adops/dbt && /home/airflow/dbt-venv/bin/dbt run -q --profiles-dir . --target-path /tmp/dbt-target --log-path /tmp/dbt-logs; \
+	  exit $$rc'
 
 smoke:
 	./scripts/smoke.sh

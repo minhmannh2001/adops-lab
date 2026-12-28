@@ -220,6 +220,18 @@ PROPOSED ──approve──► APPROVED ──claim──► EXECUTING ──gu
 
 Checked by hand (28/12/2026): double-click Approve on one proposal → one fake-ads write, action DONE, ad PAUSED; Reject on another → no write, approving it afterwards → 409; the Tempo trace of the click holds the executor and fake-ads spans. Guardrail (#13): kill switch on, two +50% budget proposals approved → still APPROVED after 5 s, no writes; switched off → both DONE, sent 33,600 (asked 42,000 from 28,000) and 57,600 (asked 72,000 from 48,000), reasons shown in the UI. Failures (#14): write delay 15 s → UNKNOWN after 10 s, reconciled to DONE 37 ms later; 422 → FAILED at attempt 1; 500 → APPROVED, retried at +10 s and +20 s, FAILED at attempt 3; executor killed while EXECUTING → after restart and lease expiry, reconciled to DONE with no second write; latency histogram visible in Prometheus. Audit + auto (#15): auto rule "CPA 7 ngày > 50,000 thì dừng" → 8 actions with no click: 6 DONE, 2 BLOCKED by cooldown; each has the chain PROPOSED (rule:4) → APPROVED (rule) → EXECUTING → DONE/BLOCKED (executor); one Tempo trace from the Airflow `evaluate_rules` task to the 8 executions.
 
+## Re-parse from raw (#16)
+
+`make reparse START=2026-12-21 END=2026-12-27 [ACCOUNT=act_7778889999]` re-normalizes the newest raw object of every (account, day) in the range, upserts it into ClickHouse, then runs `dbt run`. Use it after fixing a bug in an adapter's `normalize`: numbers are corrected from the stored API responses, without calling the platform again.
+
+- **No API call by construction:** the CLI (`python -m adops_ingest.reparse`, run inside the airflow container) builds adapters with no HTTP client (`http=None`); only `normalize` is used.
+- **Newest raw wins:** `RawStore.latest` takes the largest key under `platform/acc=/date=/`; run names start with a UTC timestamp to the microsecond, so that is the latest fetch (the one with the most late conversions).
+- **No duplicates:** the reload is a newer version of the same rows (`ReplacingMergeTree(loaded_at)`, read with `FINAL`; `fct_ad_daily` keeps the latest `loaded_at`).
+- **Missing partitions are reported:** a WARNING log per partition, a `MISSING raw: …` line each at the end, and exit code 1 (the rest is still loaded and dbt still runs).
+- **One trace per run:** span `reparse range` → `reparse` per partition → S3 list / get, ClickHouse insert (service `adops-reparse`).
+
+Checked by hand (29/12/2026): 21–27/12, all accounts → 21 partitions, 294 rows, same row count and cost before and after, 0 API requests to fake-ads (only its Docker healthcheck `GET /docs`). 1–3/12 → 5 partitions loaded, 4 listed as missing, exit code 1.
+
 ## Tests
 
 `make test` runs the fake-ads, ingest, rules and API suites and the dbt unit tests. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
