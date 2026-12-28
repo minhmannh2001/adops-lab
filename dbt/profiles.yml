@@ -1,0 +1,21 @@
+# Dev-only credentials, same as compose. Host differs: localhost on the laptop, clickhouse inside Airflow.
+adops:
+  target: dev
+  outputs:
+    dev:
+      type: clickhouse
+      host: "{{ env_var('CLICKHOUSE_HOST', 'localhost') }}"
+      port: 8123
+      user: adops
+      password: adops
+      schema: adops
+      threads: 4
+    ci:
+      # Unit tests need empty copies of the models (`dbt run --empty`); keep them away from the real tables.
+      type: clickhouse
+      host: "{{ env_var('CLICKHOUSE_HOST', 'localhost') }}"
+      port: 8123
+      user: adops
+      password: adops
+      schema: adops_ci
+      threads: 4

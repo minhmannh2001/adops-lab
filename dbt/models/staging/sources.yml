@@ -1,0 +1,6 @@
+sources:
+  - name: raw
+    schema: adops
+    description: Rows written by adops_ingest. One version per load; ReplacingMergeTree(loaded_at) merges them later.
+    tables:
+      - name: ad_stats_daily

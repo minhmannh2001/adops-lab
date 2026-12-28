@@ -1,0 +1,56 @@
+models:
+  - name: fct_ad_daily
+    description: One row per ad and day, latest load only. Input for rules (#11).
+    columns:
+      - { name: platform, data_tests: [not_null] }
+      - { name: account_id, data_tests: [not_null] }
+      - { name: ad_id, data_tests: [not_null] }
+      - { name: day, data_tests: [not_null] }
+  - name: mart_cpa_daily
+    description: CPA per account, campaign and day, for the dashboard. cpa is NULL when cv = 0.
+
+unit_tests:
+  - name: cpa_is_cost_over_cv_and_null_without_cv
+    model: mart_cpa_daily
+    given:
+      - input: ref('fct_ad_daily')
+        rows:
+          - {platform: google, account_id: "1112223333", campaign_id: c1, ad_id: G1, day: 2026-12-01, impressions: 10000, clicks: 300, cost: 60000, cv: 4}
+          - {platform: meta, account_id: act_7778889999, campaign_id: c9, ad_id: M1, day: 2026-12-01, impressions: 5000, clicks: 80, cost: 12000, cv: 0}
+    expect:
+      # SQL, not YAML rows: YAML `null` is cast to the column type and becomes 0 on ClickHouse,
+      # so a CPA of 0 would pass. Here NULL stays NULL.
+      format: sql
+      rows: |
+        select 'google' as platform, '1112223333' as account_id, 'c1' as campaign_id, toDate('2026-12-01') as day,
+               10000 as impressions, 300 as clicks, 60000 as cost, 4 as cv, toNullable(15000.0) as cpa
+        union all
+        select 'meta', 'act_7778889999', 'c9', toDate('2026-12-01'), 5000, 80, 12000, 0, CAST(NULL, 'Nullable(Float64)')
+
+  - name: latest_load_wins_so_late_conversions_overwrite
+    model: fct_ad_daily
+    given:
+      - input: ref('stg_ad_stats')
+        rows:
+          # Dec 1 loaded on Dec 2 with 1 CV, reloaded on Dec 5 after 2 late conversions arrived.
+          - {platform: meta, account_id: act_7778889999, campaign_id: c9, ad_id: M1, day: 2026-12-01, impressions: 5000, clicks: 80, cost: 12000, cv: 1, loaded_at: "2026-12-02 01:00:00"}
+          - {platform: meta, account_id: act_7778889999, campaign_id: c9, ad_id: M1, day: 2026-12-01, impressions: 5000, clicks: 80, cost: 12000, cv: 3, loaded_at: "2026-12-05 01:00:00"}
+          - {platform: meta, account_id: act_7778889999, campaign_id: c9, ad_id: M2, day: 2026-12-01, impressions: 900, clicks: 9, cost: 1500, cv: 0, loaded_at: "2026-12-02 01:00:00"}
+    expect:
+      rows:
+        - {ad_id: M1, cv: 3}
+        - {ad_id: M2, cv: 0}
+
+  - name: campaign_cpa_is_total_cost_over_total_cv_not_average_of_ad_cpas
+    model: mart_cpa_daily
+    given:
+      - input: ref('fct_ad_daily')
+        rows:
+          # G1 CPA 15,000 and G2 CPA 2,000: average would say 8,500, the truth is 80,000 / 14.
+          - {platform: google, account_id: "1112223333", campaign_id: c1, ad_id: G1, day: 2026-12-01, impressions: 10000, clicks: 300, cost: 60000, cv: 4}
+          - {platform: google, account_id: "1112223333", campaign_id: c1, ad_id: G2, day: 2026-12-01, impressions: 8000, clicks: 200, cost: 20000, cv: 10}
+          - {platform: google, account_id: "1112223333", campaign_id: c1, ad_id: G1, day: 2026-12-02, impressions: 9000, clicks: 250, cost: 50000, cv: 5}
+    expect:
+      rows:
+        - {day: 2026-12-01, impressions: 18000, clicks: 500, cost: 80000, cv: 14, cpa: 5714.285714285715}
+        - {day: 2026-12-02, impressions: 9000, clicks: 250, cost: 50000, cv: 5, cpa: 10000}

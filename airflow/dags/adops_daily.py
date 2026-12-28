@@ -1,4 +1,4 @@
-"""Daily ingest: plan -> fetch raw (one task per account x day) -> load warehouse.
+"""Daily pipeline: plan -> fetch raw (one task per account x day) -> load -> dbt run -> dbt test -> rules.
 
 Thin layer: all logic lives in adops_ingest. The day comes from data_interval_start,
 never now(), so reruns, retries and backfills each process their own day.
@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import date, timedelta
 
 import pendulum
+from airflow.providers.standard.operators.bash import BashOperator
 from airflow.sdk import Param, dag, get_current_context, task
 from airflow.timetables.interval import CronDataIntervalTimetable
 from opentelemetry import trace
@@ -54,8 +55,11 @@ def task_scope(platform: str):
 )
 def adops_daily():
     @task
-    def plan(data_interval_start=None, params=None) -> list[dict]:
-        jobs = plan_jobs(data_interval_start, params["account_id"], params["lookback_days"])
+    def plan(data_interval_start=None, dag_run=None, params=None) -> list[dict]:
+        # Airflow 3: a manual trigger without --logical-date has no data interval. Then take the last
+        # finished day before the trigger. run_after is stored on the run, so retries get the same day.
+        start = data_interval_start or dag_run.run_after - timedelta(days=1)
+        jobs = plan_jobs(start, params["account_id"], params["lookback_days"])
         return [{**j, "day": j["day"].isoformat()} for j in jobs]  # XCom stays plain JSON
 
     @task(map_index_template="{{ job.platform }} {{ job.account_id }} {{ job.day }}")
@@ -69,7 +73,19 @@ def adops_daily():
         with task_scope(fetched["platform"]) as (adapter, raw, wh):
             return load_from_raw(fetched["raw_key"], adapter=adapter, raw=raw, wh=wh)
 
-    load.expand(fetched=fetch.expand(job=plan()))
+    # dbt rebuilds whole tables: two runs at once (backfill) would race on the same table.
+    dbt = "cd /opt/adops/dbt && /home/airflow/dbt-venv/bin/dbt {} --profiles-dir . --target-path /tmp/dbt-target --log-path /tmp/dbt-logs"
+    dbt_run = BashOperator(task_id="dbt_run", bash_command=dbt.format("run"), max_active_tis_per_dag=1)
+    # Unit tests ran in CI (`make test`); here only data tests on real rows. Bad data stays bad: no retry.
+    dbt_test = BashOperator(task_id="dbt_test", bash_command=dbt.format("test --exclude-resource-type unit_test"),
+                            max_active_tis_per_dag=1, retries=0)
+
+    @task
+    def run_rules():
+        """Placeholder for #11. Default trigger rule: runs only if dbt_test passed."""
+        logging.getLogger(__name__).info("rules would run here (issue #11)")
+
+    load.expand(fetched=fetch.expand(job=plan())) >> dbt_run >> dbt_test >> run_rules()
 
 
 adops_daily()

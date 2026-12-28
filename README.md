@@ -85,11 +85,13 @@ uv run python -m adops_ingest meta act_7778889999 2026-12-01
 
 ## Airflow (daily DAG)
 
-`adops_daily` in `airflow/dags/`: `plan` then `fetch` (one mapped task per account × day) then `load` (one per raw object). Thin layer: the logic is in `adops_ingest` (`planner.plan_jobs`, `pipeline`).
+`adops_daily` in `airflow/dags/`: `plan` → `fetch` (one mapped task per account × day) → `load` (one per raw object) → `dbt_run` → `dbt_test` → `run_rules` (placeholder until #11). Thin layer: the logic is in `adops_ingest` (`planner.plan_jobs`, `pipeline`) and `dbt/`.
 
 - **Schedule:** `CronDataIntervalTimetable("0 0 * * *", Asia/Tokyo)`. A run covers one JST day and starts when that day ends.
 - **The day comes from `data_interval_start`, never `now()`.** Airflow gives it in UTC: the run for Dec 1 JST has `data_interval_start = 2026-11-30T15:00Z`. `plan_jobs` converts to JST before taking the date.
 - **Run ids use `run_after` (the interval end)**: `scheduled__2026-12-27T15:00:00+00:00` processes Dec 27 JST. `backfill create --dry-run` also lists `run_after`, not the logical date.
+- **Manual runs** (`airflow dags trigger` without `--logical-date`) have no data interval in Airflow 3; they process the last finished JST day before the trigger time (`run_after - 1 day`).
+- **dbt tasks:** `dbt_run` then `dbt_test` (data tests only; unit tests run in `make test`). One at a time across runs, since dbt rebuilds whole tables. `dbt_test` is never retried. If it fails, `run_rules` ends `upstream_failed` and does not run. dbt lives in its own venv in the image; the `dbt/` folder is mounted.
 - **Params (run conf):** `account_id` (only this account; unknown ids fail before any API call), `lookback_days` (also refetch the N previous days; default 0 until issue #10).
 - **Catchup on**, `start_date` 2026-12-20 JST, `max_active_runs=2`, each task retried 2 times.
 - **Logs:** task logs carry `dag_run_id` and `trace_id`; the task's root span `airflow fetch` / `airflow load` has `airflow.dag_run_id`. Our JSON goes to stdout (Airflow files stderr as level=error).
@@ -105,6 +107,9 @@ $AF backfill create --dag-id adops_daily --from-date 2026-12-01 --to-date 2026-1
 
 # Rerun an old day: clear its run (by logical date = data_interval_start)
 $AF tasks clear adops_daily -s 2026-12-02T15:00:00+00:00 -e 2026-12-02T15:00:00+00:00 -y
+
+# Run now for one account (processes yesterday JST)
+$AF dags trigger adops_daily -c '{"account_id": "1112223333"}'
 ```
 
 Checked by hand (28/12/2026):
@@ -112,9 +117,36 @@ Checked by hand (28/12/2026):
 - Rerunning Dec 3: a second raw object, still 12 rows with `FINAL`.
 - Catchup: pause, delete the 2 latest scheduled runs (REST `DELETE /api/v2/dags/adops_daily/dagRuns/{run_id}`), unpause: the scheduler creates both again.
 
+## dbt (staging → fact → mart)
+
+```bash
+cd dbt
+uv run dbt build --profiles-dir .            # models + all tests, against the compose ClickHouse
+uv run dbt docs generate --profiles-dir . && uv run dbt docs serve --profiles-dir . --port 8082   # lineage graph
+```
+
+| Model | Type | Grain | What it does |
+|---|---|---|---|
+| `stg_ad_stats` | view | one row per load | Renames columns of `adops.ad_stats_daily`: `cost_jpy` → `cost`, `conversions` → `cv` |
+| `fct_ad_daily` | table | ad × day | Latest load wins (`ORDER BY loaded_at DESC LIMIT 1 BY key`), so late conversions overwrite old counts |
+| `mart_cpa_daily` | table | account × campaign × day | Sums; `cpa = cost / cv`, NULL when cv = 0 |
+
+- **CPA of a group is total cost / total CV**, never the average of ad CPAs. G1 (60,000 yen, 4 CV, CPA 15,000) + G2 (20,000 yen, 10 CV, CPA 2,000): campaign CPA is 80,000 / 14 ≈ 5,714, not 8,500.
+- **Why not `FINAL` in the fact:** dbt unit tests swap inputs for literal rows, and `FINAL` only works on real tables.
+- **Tests.**
+  - Unit tests (`models/marts/marts.yml`, fixed input rows → expected rows): CPA and NULL, latest load wins, campaign CPA is not an average.
+  - Data tests on real rows: not_null on keys, one row per key, clicks ≤ impressions, cost ≥ 0 (`tests/`).
+- **ClickHouse gotchas found here.**
+  - A select alias hides the column of the same name: after `sum(cv) as cv`, writing `sum(cv)` again means `sum(sum(cv))` and fails. The CPA line uses the aliases (`cost / cv`).
+  - In unit tests, a YAML `null` is cast to the column type and becomes 0, so a CPA of 0 would pass. The NULL case is written as SQL (`format: sql`) instead.
+- Unit tests need empty copies of the models (`dbt run --empty`). `make test` builds them in schema `adops_ci` (target `ci`) so the real tables are not emptied.
+- Full rebuild each run (~450 fact rows now); switch to incremental when it gets slow.
+
+Checked by hand (28/12/2026): a DAG run with all 6 tasks green; after inserting a row with clicks > impressions, `dbt_test` failed on `fct_ad_daily_clicks_within_impressions` and `run_rules` did not run (`upstream_failed`). `dbt docs` shows `ad_stats_daily → stg_ad_stats → fct_ad_daily → mart_cpa_daily`.
+
 ## Tests
 
-`make test` runs both test suites. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
+`make test` runs the fake-ads and ingest suites and the dbt unit tests. The integration tests need `make up`; each one uses a throwaway ClickHouse database and S3 bucket.
 
 ## Notes
 

@@ -1,0 +1,10 @@
+name: adops
+version: "1.0"
+profile: adops
+model-paths: [models]
+test-paths: [tests]
+
+models:
+  adops:
+    staging: { +materialized: view }
+    marts: { +materialized: table }
