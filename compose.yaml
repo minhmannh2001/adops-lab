@@ -9,7 +9,9 @@ services:
       POSTGRES_PASSWORD: adops
       POSTGRES_DB: adops
     ports: ["5432:5432"]
-    volumes: [pg-data:/var/lib/postgresql/data]
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./scripts/pg-init.sql:/docker-entrypoint-initdb.d/pg-init.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "adops", "-d", "adops"]
       interval: 5s
@@ -65,6 +67,30 @@ services:
       RATE_LIMIT: ${RATE_LIMIT:-0}    # calls/second per account, 0 = unlimited
       JOB_POLLS: ${JOB_POLLS:-2}      # Meta report jobs say "Job Running" this many times first
     ports: ["8080:8080"]
+
+  airflow:
+    # api-server + scheduler + dag-processor + triggerer in one container (dev only).
+    build: { context: ., dockerfile: airflow/Dockerfile }
+    command: standalone
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://adops:adops@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"  # no login, local only
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Tokyo
+      FAKE_ADS_URL: http://fake-ads:8080
+      CLICKHOUSE_HOST: clickhouse
+      S3_ENDPOINT: http://s3:8333
+      OTLP_ENDPOINT: http://lgtm:4318
+    volumes: [./airflow/dags:/opt/airflow/dags]
+    ports: ["8081:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/api/v2/monitor/health >/dev/null"]
+      interval: 10s
+      start_period: 60s
+      retries: 30
 
 volumes:
   pg-data:

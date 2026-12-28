@@ -51,3 +51,16 @@ def test_meta_and_google_land_in_the_same_table(ch, s3):
     assert wh.count("meta", "act_7778889999", DAY) == 12
     meta_cost = sum(s.cost_jpy for s in generate(fake_ads.SEED, "act_7778889999", DAY))
     assert wh.total_cost_jpy("meta", "act_7778889999", DAY) == meta_cost
+
+
+def test_fetch_then_load_from_raw_matches_ingest_and_reloading_adds_no_rows(deps):
+    from adops_ingest.pipeline import fetch_to_raw, load_from_raw
+
+    adapter, raw, wh = deps
+    key = fetch_to_raw(ACCOUNT, DAY, adapter=adapter, raw=raw)
+    load_from_raw(key, adapter=adapter, raw=raw, wh=wh)
+    load_from_raw(key, adapter=adapter, raw=raw, wh=wh)  # a retried load task
+
+    want = generate(fake_ads.SEED, ACCOUNT, DAY)
+    assert wh.count("google", ACCOUNT, DAY) == len(want)
+    assert wh.total_cost_jpy("google", ACCOUNT, DAY) == sum(s.cost_jpy for s in want)

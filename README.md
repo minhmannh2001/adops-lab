@@ -6,7 +6,7 @@ The PRD and issues are kept outside this repo: `software-engineer-interview-prep
 
 ## Requirements
 
-- Docker with at least **8 GB** of memory for the VM. When Airflow is added (issue #6), the whole stack needs about 6 GB.
+- Docker with at least **8 GB** of memory for the VM. With Airflow the stack uses about 5 GB (ClickHouse ~2 GB, Grafana LGTM ~1 GB, Airflow ~1.5 GB).
 - Built and checked on Apple M4 (arm64), 16 GB RAM.
 
 ## Run
@@ -29,6 +29,7 @@ make down    # stop
 | Postgres | localhost:5432, db `adops` | adops / adops |
 | OTLP | gRPC :4317, HTTP :4318 | none |
 | fake-ads (fake Google Ads API) | http://localhost:8080/docs | none |
+| Airflow UI | http://localhost:8081 | none (everyone is admin, local only) |
 
 ## fake-ads
 
@@ -53,6 +54,8 @@ A fake ad platform API built on a deterministic generator: the same `FAKE_ADS_SE
 
 Fetches one account and one day from fake-ads, saves the raw JSON to S3, then upserts into ClickHouse. Both platforms go into the same table.
 
+Two steps, so each can be retried alone: `fetch_to_raw` (API to S3, returns the raw key) and `load_from_raw` (S3 to ClickHouse). The CLI runs both; Airflow runs them as separate tasks.
+
 ```bash
 cd ingest
 uv run python -m adops_ingest google 1112223333 2026-12-01
@@ -74,11 +77,40 @@ uv run python -m adops_ingest meta act_7778889999 2026-12-01
   - To see retries, run ingest with small pages: `PAGE_SIZE=2`.
 - **Telemetry:**
   - Spans are sent to `http://localhost:4318`. In Grafana, go to Explore → Tempo and look for service `adops-ingest`.
-  - Each trace has a root `ingest` span with children: the HTTP call to fake-ads, `s3 put` and `clickhouse insert`.
+  - A CLI trace has a root `ingest` span with `fetch raw` (HTTP calls, `s3 put`) and `load raw` (`s3 get`, `clickhouse insert`).
   - Every retry shows up as its own `POST` span.
   - Metric `ads_api_errors_total{status}` (500, 429, transport) is in Prometheus.
   - Logs are JSON on stderr, and each line carries `trace_id`.
 - **Configuration (env):** `FAKE_ADS_URL`, `CLICKHOUSE_HOST/PORT/USER/PASSWORD/DB`, `S3_ENDPOINT`, `S3_BUCKET`, `OTLP_ENDPOINT`, `API_RATE_PER_ACCOUNT`, `PAGE_SIZE`. The defaults point at the local compose stack.
+
+## Airflow (daily DAG)
+
+`adops_daily` in `airflow/dags/`: `plan` then `fetch` (one mapped task per account × day) then `load` (one per raw object). Thin layer: the logic is in `adops_ingest` (`planner.plan_jobs`, `pipeline`).
+
+- **Schedule:** `CronDataIntervalTimetable("0 0 * * *", Asia/Tokyo)`. A run covers one JST day and starts when that day ends.
+- **The day comes from `data_interval_start`, never `now()`.** Airflow gives it in UTC: the run for Dec 1 JST has `data_interval_start = 2026-11-30T15:00Z`. `plan_jobs` converts to JST before taking the date.
+- **Run ids use `run_after` (the interval end)**: `scheduled__2026-12-27T15:00:00+00:00` processes Dec 27 JST. `backfill create --dry-run` also lists `run_after`, not the logical date.
+- **Params (run conf):** `account_id` (only this account; unknown ids fail before any API call), `lookback_days` (also refetch the N previous days; default 0 until issue #10).
+- **Catchup on**, `start_date` 2026-12-20 JST, `max_active_runs=2`, each task retried 2 times.
+- **Logs:** task logs carry `dag_run_id` and `trace_id`; the task's root span `airflow fetch` / `airflow load` has `airflow.dag_run_id`. Our JSON goes to stdout (Airflow files stderr as level=error).
+- Image: `apache/airflow:3.4.1` with `adops_ingest` installed; DAG folder mounted, so DAG edits need no rebuild. Ingest code edits need `docker compose build airflow`.
+
+```bash
+AF="docker compose exec airflow airflow"
+$AF dags unpause adops_daily     # backfills and catchup do not run while paused
+
+# Backfill Dec 1..7 for one account (onboarding): 7 runs, at most 2 at a time
+$AF backfill create --dag-id adops_daily --from-date 2026-12-01 --to-date 2026-12-07 \
+    --max-active-runs 2 --dag-run-conf '{"account_id": "act_7778889999"}'
+
+# Rerun an old day: clear its run (by logical date = data_interval_start)
+$AF tasks clear adops_daily -s 2026-12-02T15:00:00+00:00 -e 2026-12-02T15:00:00+00:00 -y
+```
+
+Checked by hand (28/12/2026):
+- Backfill above: 7 runs, Dec 1..7 JST, 12 Meta rows each; no Google raw object written, so only that account's API was called. Never more than 2 runs at once.
+- Rerunning Dec 3: a second raw object, still 12 rows with `FINAL`.
+- Catchup: pause, delete the 2 latest scheduled runs (REST `DELETE /api/v2/dags/adops_daily/dagRuns/{run_id}`), unpause: the scheduler creates both again.
 
 ## Tests
 

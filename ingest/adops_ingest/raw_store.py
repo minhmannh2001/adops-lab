@@ -19,3 +19,7 @@ class RawStore:
             self.s3.put_object(Bucket=self.bucket, Key=key, Body=json.dumps(pages).encode(),
                                ContentType="application/json")
         return key
+
+    def get(self, key: str) -> list[dict]:
+        with tracer.start_as_current_span("s3 get", attributes={"s3.bucket": self.bucket, "s3.key": key}):
+            return json.loads(self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read())
