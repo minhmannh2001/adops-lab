@@ -34,6 +34,10 @@ class EnabledPatch(BaseModel):
     enabled: bool
 
 
+class KillSwitch(BaseModel):
+    on: bool
+
+
 def create_app(ch, database: str = "adops", pg=None) -> FastAPI:
     """ch: ClickHouse (stats). pg: Postgres (rules, actions)."""
     app = FastAPI(title="Ad Ops Lab API")
@@ -114,6 +118,15 @@ def create_app(ch, database: str = "adops", pg=None) -> FastAPI:
     @app.post("/api/proposals/{action_id}/reject")
     def reject(action_id: int):
         return transition(store.reject, action_id)
+
+    @app.get("/api/kill-switch")
+    def get_kill_switch():
+        return {"on": store.kill_switch(pg)}
+
+    @app.put("/api/kill-switch")
+    def put_kill_switch(body: KillSwitch):
+        """On: the executor claims nothing; approved actions wait. Off: they run."""
+        return {"on": store.set_kill_switch(pg, body.on)}
 
     FastAPIInstrumentor.instrument_app(app)
     return app

@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 type Proposal = {
   id: number; rule_id: number; platform: string; account_id: string; ad_id: string; action: string
   before_value: string; after_value: string; status: string; created_at: string
+  guardrail: { verdict: 'allow' | 'clamp' | 'deny'; reason: string | null; requested: string } | null
   reason: { metric: string; actual: number; op: string; threshold: number; window_days: number; window_end: string }
 }
 
@@ -16,6 +17,18 @@ export default function Proposals() {
   const [rows, setRows] = useState<Proposal[]>([])
   const [reload, setReload] = useState(0)
   const [error, setError] = useState('')
+  const [killSwitch, setKillSwitch] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    fetch('/api/kill-switch').then((r) => r.json()).then((k) => setKillSwitch(k.on))
+  }, [reload])
+
+  async function toggleKillSwitch() {
+    const res = await fetch('/api/kill-switch', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on: !killSwitch }),
+    })
+    setKillSwitch((await res.json()).on)
+  }
 
   async function decide(id: number, verb: 'approve' | 'reject') {
     const res = await fetch(`/api/proposals/${id}/${verb}`, { method: 'POST' })
@@ -38,18 +51,23 @@ export default function Proposals() {
             {STATUSES.map((s) => <option key={s} value={s}>{s || 'Tất cả'}</option>)}
           </select>
         </label>
+        {killSwitch !== null && (
+          <button className={killSwitch ? 'kill on' : 'kill'} onClick={toggleKillSwitch}>
+            Kill switch: {killSwitch ? 'BẬT — executor đang dừng' : 'tắt'}
+          </button>
+        )}
       </div>
       <p className="as-of">{rows.length} đề xuất</p>
       {error && <p className="error">{error}</p>}
       <table>
         <thead>
-          <tr><th>Ad</th><th>Hành động</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Rule</th><th>Trạng thái</th><th></th></tr>
+          <tr><th>Ad</th><th>Hành động</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Rule</th><th>Trạng thái</th><th>Guardrail</th><th></th></tr>
         </thead>
         <tbody>
           {rows.map((p) => (
             <tr key={p.id}>
-              <td>{p.ad_id}</td><td>{p.action}</td><td>{fmt(p.before_value)}</td><td>{fmt(p.after_value)}</td>
-              <td>{reasonText(p.reason)}</td><td>#{p.rule_id}</td><td>{p.status}</td>
+              <td>{p.ad_id}</td><td>{p.action}</td><td>{fmt(p.before_value)}</td><td>{fmt(p.after_value)}{p.guardrail?.verdict === 'clamp' && ` (clamp từ ${fmt(p.guardrail.requested)})`}</td>
+              <td>{reasonText(p.reason)}</td><td>#{p.rule_id}</td><td>{p.status}</td><td>{p.guardrail?.reason ?? ''}</td>
               <td>{p.status === 'PROPOSED' && <>
                 <button onClick={() => decide(p.id, 'approve')}>Approve</button>{' '}
                 <button onClick={() => decide(p.id, 'reject')}>Reject</button>

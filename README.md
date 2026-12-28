@@ -195,8 +195,10 @@ Checked by hand (28/12/2026): two rules (pause at CPA > 8,000; dry-run +20% budg
 ## Approve → executor (`adops_rules/executor.py`, compose service `executor`)
 
 ```
-PROPOSED ──approve──► APPROVED ──claim──► EXECUTING ──ok──► DONE
-    └─reject──► REJECTED                       └─error──► FAILED   (retry / UNKNOWN / reconcile: #14)
+PROPOSED ──approve──► APPROVED ──claim──► EXECUTING ──guardrail allow/clamp, ok──► DONE
+    └─reject──► REJECTED      ▲                 ├─guardrail deny──► BLOCKED
+                              │                 └─error──► FAILED   (retry / UNKNOWN / reconcile: #14)
+                    kill switch on: nothing is claimed, actions wait in APPROVED
 ```
 
 - **Approve / Reject** only move a PROPOSED action (`UPDATE ... WHERE status = 'PROPOSED'`). Repeating one is a no-op that returns the current row (double click, network retry); approving a REJECTED or DRY_RUN action is 409. Approve stores the request's W3C `traceparent` on the row.
@@ -204,7 +206,10 @@ PROPOSED ──approve──► APPROVED ──claim──► EXECUTING ──ok
 - **One trace across the queue:** the executor starts `execute action` as a child of the stored `traceparent`, so Tempo shows API → Postgres UPDATE → executor → fake-ads call → Postgres in one trace. The trace starts at the API (no browser OTel SDK). The executor's Postgres span is manual: auto-instrumenting psycopg there would add a root trace per idle poll.
 - **fake-ads writes:** `POST /_state/ads/{ad_id}` (absolute values only, 422 otherwise), `GET /_state/writes` (every write received, for counting real calls). One shape for both platforms; real Google and Meta differ.
 
-Checked by hand (28/12/2026): double-click Approve on one proposal → one fake-ads write, action DONE, ad PAUSED; Reject on another → no write, approving it afterwards → 409; the Tempo trace of the click holds the executor and fake-ads spans.
+- **Guardrail** (`adops_rules/guardrail.py`, pure): `check(action, live_state, ad_history, account_today, now, config)` → allow / clamp / deny with a reason. Budget changes held within ±20% of the ad's **live** budget (read from fake-ads just before sending); 24 h cooldown per ad; 10 actions per account per JST day. Defaults in `guardrail.Config`. The executor stores `{verdict, reason, requested}` in `actions.guardrail`; a clamped action's `after_value` is what was really sent.
+- **Kill switch:** `system_flags` row in Postgres, `GET/PUT /api/kill-switch {"on": true}`, button on the "Đề xuất" tab. Checked inside the claim statement: while on, nothing is claimed and approved actions wait (not BLOCKED); turning it off resumes them.
+
+Checked by hand (28/12/2026): double-click Approve on one proposal → one fake-ads write, action DONE, ad PAUSED; Reject on another → no write, approving it afterwards → 409; the Tempo trace of the click holds the executor and fake-ads spans. Guardrail (#13): kill switch on, two +50% budget proposals approved → still APPROVED after 5 s, no writes; switched off → both DONE, sent 33,600 (asked 42,000 from 28,000) and 57,600 (asked 72,000 from 48,000), reasons shown in the UI.
 
 ## Tests
 

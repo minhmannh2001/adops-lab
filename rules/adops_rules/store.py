@@ -82,6 +82,15 @@ def reject(conn, action_id: int) -> dict | None:
     return _transition(conn, action_id, "REJECTED", {"REJECTED"})
 
 
+def kill_switch(conn) -> bool:
+    return conn.execute("SELECT value FROM system_flags WHERE name = 'kill_switch'").fetchone()[0]
+
+
+def set_kill_switch(conn, on: bool) -> bool:
+    conn.execute("UPDATE system_flags SET value = %s, updated_at = now() WHERE name = 'kill_switch'", (on,))
+    return on
+
+
 def list_actions(conn, status: str | None = None) -> list[dict]:
     with conn.cursor(row_factory=dict_row) as cur:
         return cur.execute("SELECT * FROM actions WHERE %(s)s::text IS NULL OR status = %(s)s ORDER BY id DESC",

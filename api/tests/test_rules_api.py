@@ -54,3 +54,10 @@ def test_approve_is_repeatable_and_stores_the_trace_of_the_click(ops_api, pg):
     assert first.json()["traceparent"].startswith("00-0af7651916cd43dd8448eb211c80319c-")  # same trace
     assert ops_api.post(f"/api/proposals/{action_id}/reject").status_code == 409
     assert ops_api.post("/api/proposals/999/approve").status_code == 404
+
+
+def test_kill_switch_can_be_turned_on_and_off(ops_api):
+    assert ops_api.get("/api/kill-switch").json() == {"on": False}
+    assert ops_api.put("/api/kill-switch", json={"on": True}).json() == {"on": True}
+    assert ops_api.get("/api/kill-switch").json() == {"on": True}
+    assert ops_api.put("/api/kill-switch", json={"on": "maybe"}).status_code == 422
