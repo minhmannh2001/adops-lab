@@ -4,7 +4,7 @@ A small, fully local **ad operations platform**, built to learn how ad-tech back
 
 No cloud account and no real ad account are needed: everything runs in Docker on one machine.
 
-![CPA dashboard: cost per day, CPA per day and per-ad table](docs/images/web-dashboard.jpg)
+![CPA dashboard: totals, cost per day, CPA per day and a table per campaign](docs/images/web-dashboard.jpg)
 
 **What you can learn here**
 
