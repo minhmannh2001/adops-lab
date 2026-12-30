@@ -4,6 +4,8 @@ A small, fully local **ad operations platform**, built to learn how ad-tech back
 
 No cloud account and no real ad account are needed: everything runs in Docker on one machine.
 
+![CPA dashboard: cost per day, CPA per day and per-ad table](docs/images/web-dashboard.jpg)
+
 **What you can learn here**
 
 - The ad-ops problems behind the code: rate-limited and flaky platform APIs, two platforms with different units, numbers of past days that keep changing (late conversions), and automation that must never spend a customer's money twice.
@@ -100,9 +102,12 @@ $AF dags unpause adops_daily
 
 Watch the runs in the Airflow UI. Each run fetches all 3 accounts, keeps the raw responses in S3, loads ClickHouse, rebuilds the dbt models and runs the data tests. A run takes about 1–3 minutes, because it refetches the last 28 days of Meta and 14 days of Google for late conversions.
 
+![Airflow: one row per task, one column per daily run; the red square is a run that failed and was fixed](docs/images/airflow.jpg)
+
 > Running this long after December 2026? Every missed day becomes one run. Change `start_date` in `airflow/dags/adops_daily.py` to a recent date before unpausing (the DAG folder is mounted; no rebuild).
 
 Then open the **web dashboard** (http://localhost:5173): pick an account and a date range to see cost, conversions and CPA per ad, campaign or day.
+The screenshot at the top of this page is that view.
 
 ### 3. Add rules, approve an action
 
@@ -123,11 +128,23 @@ $AF dags trigger adops_daily      # rules run at the end of each DAG run
 
 After the run, the web UI's **"Đề xuất"** (proposals) tab lists what the rules propose. Click **Approve** on one: the executor picks it up within a second, checks the guardrail, calls the fake platform, and the row becomes DONE (or BLOCKED, with the reason). The **"Audit"** tab shows each step: who, when, from which status to which.
 
+![Proposals: what each rule proposes, its reason, and the guardrail's verdict (here: blocked by the 24 h cooldown)](docs/images/web-proposals.jpg)
+
+The audit of one action whose platform call timed out: the executor marked it UNKNOWN, then `reconcile` read the ad back, found it already paused and closed it as DONE without sending the change twice.
+
+![Audit trail of one action: rule, operator, executor, reconcile](docs/images/web-audit.jpg)
+
 ### 4. Follow it in Grafana
 
 Grafana → Explore → Tempo → Search, service `adops-api` → open the newest `POST /api/proposals/{action_id}/approve` trace. You see the API request, the Postgres update, then (after the queue) the executor reading the ad and calling fake-ads, all in one trace. Open the `execute action` span and click **Related logs** to see the executor's log lines for exactly that action.
 
+![One trace: the approve request in the API (blue), then the executor reading the ad, updating Postgres and calling fake-ads (green)](docs/images/tempo-trace.jpg)
+
+![Related logs: Grafana opens Loki next to the trace, filtered by the span's trace_id](docs/images/tempo-to-loki.jpg)
+
 The **Ad Ops Lab** dashboard (http://localhost:3000/d/adops-lab) shows data freshness, platform API errors and executor latency.
+
+![Grafana dashboard: data freshness, platform API errors during a FAIL_RATE=0.3 run, executor latency p50/p95, actions finished per status](docs/images/grafana-dashboard.jpg)
 
 ## Scenarios to try
 
