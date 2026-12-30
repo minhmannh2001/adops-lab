@@ -1,0 +1,8 @@
+# Grafana dashboard provider, mounted into the otel-lgtm image's provisioning folder: dashboards in
+# /otel-lgtm/adops-dashboards appear in Grafana at start, no clicking.
+apiVersion: 1
+providers:
+  - name: "Ad Ops Lab"
+    type: file
+    options:
+      path: /otel-lgtm/adops-dashboards

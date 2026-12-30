@@ -22,7 +22,7 @@ make down    # stop
 
 | Service | URL | Login (dev only) |
 |---|---|---|
-| Grafana (traces, logs, metrics) | http://localhost:3000 | admin / admin |
+| Grafana (traces, logs, metrics), dashboard `/d/adops-lab` | http://localhost:3000 | admin / admin |
 | S3 API (SeaweedFS), bucket `raw` | http://localhost:8333 | no auth, any key works |
 | SeaweedFS file browser | http://localhost:8888/buckets/ | none |
 | ClickHouse HTTP | http://localhost:8123 | adops / adops |
@@ -231,6 +231,147 @@ Checked by hand (28/12/2026): double-click Approve on one proposal → one fake-
 - **One trace per run:** span `reparse range` → `reparse` per partition → S3 list / get, ClickHouse insert (service `adops-reparse`).
 
 Checked by hand (29/12/2026): 21–27/12, all accounts → 21 partitions, 294 rows, same row count and cost before and after, 0 API requests to fake-ads (only its Docker healthcheck `GET /docs`). 1–3/12 → 5 partitions loaded, 4 listed as missing, exit code 1.
+
+## Observability: Grafana dashboard, logs in Loki (#17)
+
+- **Dashboard "Ad Ops Lab"** (http://localhost:3000/d/adops-lab), provisioned at start from `grafana/` (mounted into the lgtm image), no clicking:
+  - **Độ tươi dữ liệu:** `adops_data_age_seconds` = now − newest `loaded_at` in `fct_ad_daily`, from the API (a gauge read every 60 s; the lgtm Grafana has no ClickHouse plugin). Normal: under ~25 h (DAG at 00:00 JST). Pause the DAG and it only grows.
+  - **Lỗi API nền tảng:** `ads_api_errors_total{status}`, 429 / 5xx / transport responses the resilient caller met.
+  - **Độ trễ executor:** p50 / p95 of `adops_action_latency_seconds` (approval → DONE / FAILED / BLOCKED), plus actions finished per status.
+- **Logs → Loki over OTLP:** `setup_telemetry` adds an OTLP log exporter next to traces and metrics, so every service's logs reach Loki with `trace_id` / `span_id`. JSON lines still go to stdout (`docker compose logs`).
+- **Tempo → Loki:** in a trace, open a span and click **Related logs**: Grafana opens Loki with `{service_name="…"} | trace_id = "…"` (the lgtm Tempo datasource is already set up for it). The executor logs `action executed` / `action reconciled` inside the action's span for this.
+- **fake-ads keeps its state:** ad changes and the write log are saved to `/data/state.json` (volume `fake-ads-data`, `STATE_FILE`), so rebuilding fake-ads no longer turns paused ads back to ACTIVE. `make reset` wipes it with the other volumes.
+
+## Try it: scenarios
+
+Each scenario: **do** (commands), **look** (where), **expect** (result). Start with `make up`. Shortcuts used below:
+
+```bash
+AF="docker compose exec airflow airflow"
+$AF dags unpause adops_daily      # paused DAGs run nothing, manual triggers included
+```
+
+Runs take 1–3 minutes; watch them in the Airflow UI (http://localhost:8081, DAG `adops_daily`).
+
+### 1. Platform API fails 30% of calls
+
+- **Do:**
+  ```bash
+  FAIL_RATE=0.3 docker compose up -d --wait fake-ads
+  $AF dags trigger adops_daily -c '{"account_id": "1112223333", "lookback_days": 3}'
+  # when the run is done, back to normal:
+  docker compose up -d --wait fake-ads
+  ```
+- **Look:** Grafana dashboard, panel "Lỗi API nền tảng"; Airflow run; Tempo (Explore → Tempo → Search, service `adops-airflow`) → a `fetch` trace.
+- **Expect:** bars of HTTP 500 on the panel; the run still succeeds (each call is retried with backoff); in the trace, a `POST` span with `http.status_code` 500 (red) before the one with 200. The same rows in the dashboard as without faults.
+
+### 2. Backfill 7 days
+
+- **Do:**
+  ```bash
+  $AF backfill create --dag-id adops_daily --from-date 2026-12-01 --to-date 2026-12-07 \
+      --max-active-runs 2 --reprocess-behavior completed \
+      --dag-run-conf '{"account_id": "act_7778889999", "lookback_days": 0}'
+  ```
+  Without `--reprocess-behavior completed`, days that already have a successful run are skipped (default `none`: only missing runs).
+- **Look:** Airflow UI, DAG runs; the web dashboard (http://localhost:5173), account `act_7778889999`, range 1–7/12, grouped by day.
+- **Expect:** 7 runs (1..7/12 JST), never more than 2 running at once; one fetch task per run; 7 days of data in the dashboard. Run it again: no duplicate rows (same totals).
+
+### 3. Onboard a new account
+
+The account lists are code in this demo (no accounts table yet), in two places.
+
+- **Do:**
+  1. `fake-ads/generator.py`, `_ACCOUNTS`: add `("meta", "act_1231231234", 2, 3),` (platform, id, campaigns, ads per campaign).
+  2. `ingest/adops_ingest/planner.py`, `ACCOUNTS`: add `"act_1231231234": "meta",`.
+  3. Rebuild and backfill only that account:
+     ```bash
+     docker compose up -d --build --wait fake-ads airflow
+     $AF dags unpause adops_daily
+     $AF backfill create --dag-id adops_daily --from-date 2026-12-20 --to-date 2026-12-26 \
+         --max-active-runs 2 --reprocess-behavior completed \
+         --dag-run-conf '{"account_id": "act_1231231234", "lookback_days": 0}'
+     ```
+     These days already have scheduled runs (catchup), so `--reprocess-behavior completed` is required: without it the backfill finishes at once with no run, although it logs "Created backfill Dag run". The re-run days take this conf (only the new account).
+- **Look:** web dashboard, account picker; the S3 browser (http://localhost:8888/buckets/raw/): only `meta/acc=act_1231231234/` gets new objects.
+- **Expect:** `act_1231231234` in the picker, 6 ads, 20–26/12 filled; the other accounts were not called.
+- **Undo** (all three steps: with the account still in ClickHouse, `evaluate_rules` asks fake-ads for its ads, gets 404 and fails):
+  ```bash
+  git checkout fake-ads/generator.py ingest/adops_ingest/planner.py
+  docker compose up -d --build --wait fake-ads airflow
+  docker compose exec clickhouse clickhouse-client -u adops --password adops \
+      -q "DELETE FROM adops.ad_stats_daily WHERE account_id = 'act_1231231234'"
+  docker compose exec airflow sh -c 'cd /opt/adops/dbt && /home/airflow/dbt-venv/bin/dbt run -q --profiles-dir . --target-path /tmp/dbt-target --log-path /tmp/dbt-logs'
+  ```
+  Its raw objects stay in S3 (harmless) until `make reset`.
+
+### 4. Late conversion
+
+Meta reports a day's conversions over 28 days, Google over 14. fake-ads has a movable "today".
+
+- **Do:**
+  ```bash
+  curl -X PUT localhost:8080/_fake/today -H 'Content-Type: application/json' -d '{"date": "2026-12-28"}'
+  $AF dags trigger adops_daily -c '{"account_id": "1112223333"}'
+  # after the run, note the CPA of 24/12 (below), then move "today" one day:
+  curl -X PUT localhost:8080/_fake/today -H 'Content-Type: application/json' -d '{"date": "2026-12-29"}'
+  $AF dags trigger adops_daily -c '{"account_id": "1112223333"}'
+  curl -s 'localhost:8090/api/accounts/1112223333/cpa?start=2026-12-24&end=2026-12-24&group_by=day'
+  # finally back to the real date:
+  curl -X PUT localhost:8080/_fake/today -H 'Content-Type: application/json' -d '{"date": null}'
+  ```
+- **Look:** the API response, or the web dashboard (account `1112223333`, day 24/12).
+- **Expect:** after the second run, 24/12 has more CV and a lower CPA than after the first: the daily run refetches the last 14 days (lookback) and the newer numbers replace the old ones, still one row per ad and day.
+
+### 5. Approve twice
+
+- **Do:** web dashboard → tab "Đề xuất" → filter PROPOSED → double-click **Approve** on one row (or run `curl -X POST localhost:8090/api/proposals/<id>/approve` twice). No PROPOSED rows? Trigger a run (scenario 4's trigger) so the rules propose.
+- **Look:** tab "Audit" (filter by that id); `curl -s localhost:8080/_state/writes` (every write fake-ads received).
+- **Expect:** the action ends DONE (or BLOCKED by the guardrail, see 6) with one APPROVED in its audit and at most one write for that ad. Reject another row, then Approve it: HTTP 409.
+
+### 6. Budget clamp (guardrail)
+
+- **Do:** a rule that asks +50% budget, then approve what it proposes:
+  ```bash
+  curl -X POST localhost:8090/api/rules -H 'Content-Type: application/json' -d '{"name": "CPA < 3,000 thì tăng ngân sách 50%",
+    "metric": "cpa", "op": "<", "threshold": 3000, "window_days": 7, "min_cost": 1000, "min_cv": 1,
+    "action": {"type": "set_budget", "change_pct": 50}}'
+  $AF dags trigger adops_daily -c '{"account_id": "4445556666"}'
+  ```
+  After the run, Approve one of its `set_budget` proposals in "Đề xuất".
+- **Look:** "Đề xuất" (columns guardrail / value), "Audit".
+- **Expect:** the budget sent is held within ±20% of the ad's live budget. Example: live 39,000, asked 58,500, sent 46,800: the value column shows "46,800 (clamp từ 58,500)", the guardrail column "budget 58,500 is beyond ±20% of current 39,000: sent 46,800". An ad changed in the last 24 h is BLOCKED (cooldown) instead; an account's 11th action in one JST day is BLOCKED too.
+
+### 7. Kill switch
+
+- **Do:** "Đề xuất" → **Kill switch** on (or `curl -X PUT localhost:8090/api/kill-switch -H 'Content-Type: application/json' -d '{"on": true}'`), Approve one proposal, wait 10 s, switch off.
+- **Look:** "Đề xuất" (status), `curl -s localhost:8080/_state/writes`.
+- **Expect:** while on, the action stays APPROVED and nothing is written; a few seconds after switching off it runs (DONE / BLOCKED).
+
+### 8. Timeout, then reconcile
+
+- **Do:**
+  ```bash
+  curl -X PUT localhost:8080/_fake/write-faults -H 'Content-Type: application/json' -d '{"delay": 15}'
+  # Approve one proposal in the UI, wait 20 s, then clear the fault:
+  curl -X PUT localhost:8080/_fake/write-faults -H 'Content-Type: application/json' -d '{}'
+  ```
+- **Look:** "Audit" for that action; `docker compose logs executor --since 1m`.
+- **Expect:** EXECUTING → UNKNOWN (the executor waited 10 s; fake-ads did write, but answered late) → DONE by `reconcile`, which read the ad back and found it already as intended. One write in `/_state/writes`, not two.
+
+### 9. Follow one trace from the UI to fake-ads
+
+- **Do:** Approve one proposal in the UI.
+- **Look:** Grafana → Explore → Tempo → Search, service `adops-api`, name `POST /api/proposals/{action_id}/approve` → newest trace. Open the `execute action` span → **Related logs**.
+- **Expect:** one trace: API request → Postgres UPDATE → (queue) → `adops-executor` `execute action` → `GET` live ad → Postgres → `POST` to fake-ads → Postgres. The logs pane shows that span's executor log lines (`HTTP Request: GET …`, `POST …`, `action executed`).
+
+### 10. Data gets stale
+
+- **Do:** `$AF dags pause adops_daily`, wait a few minutes (or a day).
+- **Look:** dashboard panel "Độ tươi dữ liệu".
+- **Expect:** the number only grows (+60 s per minute). Unpause: the next run brings it back near 0.
+
+Checked by hand (30/12/2026), every scenario above with its commands: 30% failures → run succeeded, 6 HTTP 500 on the panel, a `POST` 500 span then 200 (this found `evaluate_rules` reading ad state without retries, now fixed); backfill → 7 runs, at most 2 at once, same costs; onboarding `act_1231231234` → 6 ads, 20–26/12, only that account called, then undone; late conversion → 24/12 CV 40 → 50, CPA 24,619 → 19,695, 18 rows; approve twice → 1 write, approve after reject → 409; clamp → asked 58,500, sent 46,800; kill switch → waited in APPROVED, DONE after off; timeout → UNKNOWN → DONE by reconcile, 1 write; trace → Related logs showed the executor's 3 lines; DAG paused → data age 43,942 s → 44,062 s in 2 min.
 
 ## Tests
 

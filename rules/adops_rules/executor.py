@@ -1,4 +1,6 @@
 """Executor: claims approved actions from Postgres and applies them on the platform. Runs as its own process."""
+import logging
+
 import httpx
 from opentelemetry import metrics, propagate, trace
 from psycopg.rows import dict_row
@@ -9,6 +11,7 @@ from adops_rules import guardrail
 from adops_rules.engine import AdState
 
 tracer = trace.get_tracer(__name__)
+log = logging.getLogger(__name__)
 # Exported as adops_action_latency_seconds_bucket{status=...}: Approve click to final state, queue wait included.
 _latency = metrics.get_meter(__name__).create_histogram(
     "adops.action.latency", unit="s", description="Time from approval to DONE / FAILED / BLOCKED")
@@ -106,27 +109,37 @@ def run_once(conn, http: ResilientHttp, worker: str, base_url: str = "", lease: 
     # Continue the trace of the Approve click: one trace from UI to platform, across the queue.
     with tracer.start_as_current_span("execute action", context=_parent(action), attributes={
             "action.id": action["id"], "action.type": action["action"], "ad.id": action["ad_id"], "worker": worker}) as span:
-        try:
-            live = _live(http, base_url, action)
-        except ApiError as e:
-            return _on_error(conn, action, e, sent=False)
-        if live is None:
-            return _finish(conn, action, "FAILED", f"ad {action['ad_id']} not found on the platform")
-        decision = _guard(conn, live, action)
-        span.set_attribute("guardrail.verdict", decision.verdict)
-        # Written before the call: if we die or time out, reconcile knows exactly what we meant to set.
-        action = _update(conn, action["id"], "after_value = %(after)s, guardrail = %(g)s", after=decision.after,
-                         g=Jsonb({"verdict": decision.verdict, "reason": decision.reason,
-                                  "requested": action["after_value"]}))
-        if decision.verdict == "deny":
-            return _finish(conn, action, "BLOCKED")
-        try:
-            http.post(f"{base_url}/_state/ads/{action['ad_id']}", json=_change(action["action"], decision.after),
-                      headers={"Idempotency-Key": action["idempotency_key"]})
-        except ApiError as e:
-            span.set_status(trace.StatusCode.ERROR, str(e))
-            return _on_error(conn, action, e, sent=True)
-        return _finish(conn, action, "DONE")
+        return _logged("executed", _execute(conn, http, base_url, action, span))
+
+
+def _logged(step: str, action: dict) -> dict:
+    """Logged inside the action's span, so the line carries its trace_id (Tempo -> Loki link)."""
+    log.info(f"action {step}", extra={k: action[k] for k in ("id", "action", "ad_id", "status", "attempts")})
+    return action
+
+
+def _execute(conn, http: ResilientHttp, base_url: str, action: dict, span) -> dict:
+    try:
+        live = _live(http, base_url, action)
+    except ApiError as e:
+        return _on_error(conn, action, e, sent=False)
+    if live is None:
+        return _finish(conn, action, "FAILED", f"ad {action['ad_id']} not found on the platform")
+    decision = _guard(conn, live, action)
+    span.set_attribute("guardrail.verdict", decision.verdict)
+    # Written before the call: if we die or time out, reconcile knows exactly what we meant to set.
+    action = _update(conn, action["id"], "after_value = %(after)s, guardrail = %(g)s", after=decision.after,
+                     g=Jsonb({"verdict": decision.verdict, "reason": decision.reason,
+                              "requested": action["after_value"]}))
+    if decision.verdict == "deny":
+        return _finish(conn, action, "BLOCKED")
+    try:
+        http.post(f"{base_url}/_state/ads/{action['ad_id']}", json=_change(action["action"], decision.after),
+                  headers={"Idempotency-Key": action["idempotency_key"]})
+    except ApiError as e:
+        span.set_status(trace.StatusCode.ERROR, str(e))
+        return _on_error(conn, action, e, sent=True)
+    return _finish(conn, action, "DONE")
 
 
 def _parent(action: dict):
@@ -155,13 +168,12 @@ def reconcile_once(conn, http: ResilientHttp, base_url: str = "") -> dict | None
         except ApiError:
             return action  # platform unreachable: try again when this lease runs out
         if live and live == {**live, **_change(action["action"], action["after_value"])}:
-            return _finish(conn, action, "DONE")
-        return _retry_or_fail(conn, action, f"reconcile: ad not in the intended state ({action['status']})")
+            return _logged("reconciled", _finish(conn, action, "DONE"))
+        return _logged("reconciled", _retry_or_fail(conn, action, f"reconcile: ad not in the intended state ({action['status']})"))
 
 
 def main():
     """Poll forever: settle one uncertain action, execute one approved action; sleep 1s when both had nothing."""
-    import logging
     import os
     import socket
     import sys
@@ -173,7 +185,6 @@ def main():
 
     env = os.environ.get
     setup_telemetry("adops-executor", otlp_endpoint=env("OTLP_ENDPOINT"), log_stream=sys.stdout)
-    log = logging.getLogger("executor")
     worker = f"{socket.gethostname()}-{os.getpid()}"
     http = ResilientHttp(httpx.Client(timeout=10), max_attempts=1)  # retries go through the queue
     base_url = env("FAKE_ADS_URL")
@@ -182,9 +193,6 @@ def main():
         while True:
             settled = reconcile_once(conn, http, base_url)
             action = run_once(conn, http, worker, base_url)
-            for step, a in (("reconciled", settled), ("executed", action)):
-                if a:
-                    log.info(f"action {step}", extra={k: a[k] for k in ("id", "action", "ad_id", "status", "attempts")})
             if not settled and not action:
                 time.sleep(1)
 

@@ -1,5 +1,6 @@
 """fake-ads: imitates the shape of ad platform APIs, backed by generator.py."""
 import base64
+import json
 import math
 import os
 import random
@@ -8,6 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -35,6 +37,26 @@ class FakeToday(BaseModel):
 app.state.ads = {}
 app.state.writes = []  # every write received, in order, so tests and demos can count real calls
 app.state.write_faults = {"status": None, "delay": 0}
+# A real platform never forgets a paused ad. With STATE_FILE set (compose: a volume), ad changes and the
+# write log are saved after each write and read back at start, so rebuilding the container keeps them.
+app.state.state_file = Path(os.environ["STATE_FILE"]) if os.environ.get("STATE_FILE") else None
+
+
+def load_state() -> None:
+    f = app.state.state_file
+    if f and f.exists():
+        saved = json.loads(f.read_text())
+        app.state.ads, app.state.writes = saved["ads"], saved["writes"]
+
+
+def _save_state() -> None:
+    if f := app.state.state_file:
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ads": app.state.ads, "writes": app.state.writes}))
+        tmp.replace(f)  # atomic: a crash mid-write never leaves a half file
+
+
+load_state()
 
 
 class WriteFaults(BaseModel):
@@ -87,6 +109,7 @@ def change_ad(ad_id: str, change: AdChange, idempotency_key: str | None = Header
     app.state.ads[ad_id] = {**app.state.ads.get(ad_id, {}), **diff}
     app.state.writes.append({"ad_id": ad_id, "change": diff, "idempotency_key": idempotency_key,
                              "at": datetime.now(ZoneInfo("UTC")).isoformat()})
+    _save_state()
     time.sleep(app.state.write_faults["delay"])  # sync endpoint: runs in a worker thread, server stays up
     return {"ad_id": ad_id, **_initial(ad_id), **app.state.ads[ad_id]}
 

@@ -57,12 +57,17 @@ services:
   lgtm:
     image: grafana/otel-lgtm:latest
     ports: ["3000:3000", "4317:4317", "4318:4318"]
-    volumes: [lgtm-data:/data]
+    volumes:
+      - lgtm-data:/data
+      - ./grafana/adops.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/adops.yaml:ro
+      - ./grafana/dashboards:/otel-lgtm/adops-dashboards:ro
 
   fake-ads:
     build: ./fake-ads
+    volumes: [fake-ads-data:/data]
     environment:
       FAKE_ADS_SEED: "42"
+      STATE_FILE: /data/state.json    # ad changes and write log survive rebuilds
       FAIL_RATE: ${FAIL_RATE:-0}      # e.g. FAIL_RATE=0.3 make up
       RATE_LIMIT: ${RATE_LIMIT:-0}    # calls/second per account, 0 = unlimited
       JOB_POLLS: ${JOB_POLLS:-2}      # Meta report jobs say "Job Running" this many times first
@@ -140,3 +145,4 @@ volumes:
   ch-data:
   s3-data:
   lgtm-data:
+  fake-ads-data:

@@ -52,3 +52,16 @@ def test_write_faults_fail_writes_with_a_status_or_apply_them_then_answer_late()
 
     client.put("/_fake/write-faults", json={})
     assert app.state.write_faults == {"status": None, "delay": 0}
+
+
+def test_ad_state_and_write_log_survive_a_restart_when_a_state_file_is_set(tmp_path):
+    from app import load_state
+    app.state.ads, app.state.writes, app.state.state_file = {}, [], tmp_path / "state.json"
+    ad = client.get("/_state/ads", params={"account_id": "act_7778889999"}).json()[0]["ad_id"]
+    client.post(f"/_state/ads/{ad}", json={"status": "PAUSED"})
+
+    app.state.ads, app.state.writes = {}, []        # process restarted: memory is empty...
+    load_state()                                     # ...and reads the file back at start
+
+    assert app.state.ads == {ad: {"status": "PAUSED"}} and len(app.state.writes) == 1
+    app.state.state_file = None

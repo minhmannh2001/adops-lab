@@ -92,6 +92,7 @@ def adops_daily():
         from adops_rules.engine import AdState
         from adops_rules.job import evaluate_rules as run
         from adops_ingest.planner import JST
+        from adops_ingest.resilient_http import ResilientHttp
         from adops_ingest.telemetry import setup_telemetry
 
         env = os.environ.get
@@ -100,9 +101,11 @@ def adops_daily():
         window_end = start.astimezone(JST).date()  # same day the fetches of this run were for
         ch = clickhouse_connect.get_client(host=env("CLICKHOUSE_HOST", "localhost"), username="adops", password="adops")
 
+        # Same retries as the fetches: one 500 from the platform must not fail the whole task.
+        api = ResilientHttp(httpx.Client(timeout=30))
+
         def ad_states(account_id: str) -> dict:
-            res = httpx.get(f"{env('FAKE_ADS_URL')}/_state/ads", params={"account_id": account_id}, timeout=30)
-            res.raise_for_status()
+            res = api.get(f"{env('FAKE_ADS_URL')}/_state/ads", params={"account_id": account_id}, limit_key=account_id)
             return {a["ad_id"]: AdState(a["status"], a["daily_budget"]) for a in res.json()}
 
         try:

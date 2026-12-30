@@ -1,12 +1,18 @@
-"""One call per process: traces to the OTLP collector, JSON logs that carry trace_id."""
+"""One call per process: traces, metrics and logs to the OTLP collector (Tempo, Prometheus, Loki),
+plus JSON log lines on stdout/stderr. Every log record carries the current trace_id."""
 import json
 import logging
 import sys
 
 from opentelemetry import metrics, trace
+from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
+from opentelemetry.logs import set_logger_provider
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -36,8 +42,8 @@ class JsonFormatter(logging.Formatter):
 
 
 def setup_telemetry(service: str, otlp_endpoint: str | None = "http://localhost:4318",
-                    log_stream=sys.stderr) -> tuple[TracerProvider, MeterProvider]:
-    """Returns both providers; call .shutdown() on them before exit to flush."""
+                    log_stream=sys.stderr) -> tuple:
+    """Returns the providers; call .shutdown() on each before exit to flush."""
     resource = Resource.create({"service.name": service})
     provider = TracerProvider(resource=resource)
     readers = []
@@ -54,4 +60,11 @@ def setup_telemetry(service: str, otlp_endpoint: str | None = "http://localhost:
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(logging.INFO)
-    return provider, meter_provider
+    if not otlp_endpoint:
+        return provider, meter_provider
+    # Logs to Loki too, with trace_id / span_id, so Grafana links a Tempo span to its log lines.
+    log_provider = LoggerProvider(resource=resource)
+    log_provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=f"{otlp_endpoint}/v1/logs")))
+    set_logger_provider(log_provider)
+    root.addHandler(LoggingHandler(logger_provider=log_provider))
+    return provider, meter_provider, log_provider

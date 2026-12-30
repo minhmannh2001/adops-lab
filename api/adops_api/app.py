@@ -7,7 +7,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from adops_rules import store
-from opentelemetry import propagate, trace
+from opentelemetry import metrics, propagate, trace
+from opentelemetry.metrics import CallbackOptions, Observation
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
 tracer = trace.get_tracer(__name__)
@@ -28,6 +29,15 @@ def cpa(cost: int, cv: float) -> int | None:
 MAX_DAYS = 366
 # Columns each grouping keeps. Picked from this fixed map, never from user text, so no SQL injection.
 GROUP_COLUMNS = {"ad": ["platform", "campaign_id", "ad_id"], "campaign": ["platform", "campaign_id"], "day": ["day"]}
+
+
+def register_data_age(meter: metrics.Meter, ch, database: str = "adops") -> None:
+    """adops_data_age_seconds: how old the newest loaded data is. Grows while the DAG is not running."""
+    def observe(_: CallbackOptions):
+        age = ch.query(f"SELECT dateDiff('second', maxOrNull(loaded_at), now64(3)) FROM {database}.fct_ad_daily").first_row[0]
+        return [] if age is None else [Observation(age)]
+    meter.create_observable_gauge("adops.data.age", callbacks=[observe], unit="s",
+                                  description="Seconds since the newest row was loaded into fct_ad_daily")
 
 
 class EnabledPatch(BaseModel):
